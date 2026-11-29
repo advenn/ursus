@@ -220,7 +220,11 @@ func (rw *legacyRewrite) group(g *schema.GroupNode) (*schema.GroupNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	return schema.NewGroupNodeLogical(g.Name(), g.RepetitionType(), fields, g.LogicalType(), g.FieldID())
+	// arrow-go takes a logical type on a group only where it is a nested one.
+	if lt := g.LogicalType(); lt != nil && lt.IsNested() {
+		return schema.NewGroupNodeLogical(g.Name(), g.RepetitionType(), fields, lt, g.FieldID())
+	}
+	return schema.NewGroupNode(g.Name(), g.RepetitionType(), fields, g.FieldID())
 }
 
 // relayout is the file r reads, its leaves' levels and values written again under
