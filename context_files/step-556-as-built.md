@@ -124,9 +124,12 @@ is in the case's own param, as base64. The file sets:
 - **pyarrow, in V2 pages**;
 - **pyarrow, every list, element and field non-nullable.**
 
-ursus reads each file whole and in batches of 1 and 7 rows. Each must equal its
-writer's own reading. `roundtrip_*` writes each frame with ursus and reads it back,
-held to Polars' own round trip.
+ursus reads each file whole and in batches of 1 and 7 rows. Each must equal Polars'
+reading of it. pyarrow's own reading cannot be the answer: pyarrow 25.0.1 refuses
+to read back its files where an Array holding a null sits in a column ("Expected
+all lists to be of size=2"). It writes such an Array as the empty list it is, and
+Polars and ursus read it. `roundtrip_*` writes each frame with ursus and reads it
+back, held to Polars' own round trip.
 
 pyarrow joins the oracle's requirements. The recorded job now also fails on a
 recording it made that is not committed, and uploads what it recorded when it fails.
@@ -143,9 +146,10 @@ levels and values:
 Each rewrite must read as the original file does.
 
 **The oracle workflow's `nested` job**: ursus writes each round-trip frame
-(`TestParquetNestedForPyarrow`, when `URSUS_NESTED_OUT` is set), and pyarrow and
-Polars read each file back as that frame (`read_ursus_nested.py`). The workflow now
-also runs on a change to the Parquet source.
+(`TestParquetNestedForPyarrow`, when `URSUS_NESTED_OUT` is set), and Polars and
+pyarrow read each file back as that frame (`read_ursus_nested.py`). Where pyarrow
+refuses ursus's file, it must refuse its own file of the same frame for the same
+reason. The workflow now also runs on a change to the Parquet source.
 
 **Existing tests that expected refusals**:
 - `TestNestedParquetByHand`'s two refusal controls, `List(List(Int64))` and

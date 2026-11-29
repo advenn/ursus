@@ -9,11 +9,13 @@ parquet_b64 is a file's bytes, written here from a generated frame:
   - polars_*: by Polars' write_parquet, its answer Polars' read_parquet of the bytes;
     polars_*_groups in row groups of 7 rows;
   - pyarrow_*: by pyarrow's write_table, in pages of 256 bytes and row groups of 23
-    rows, so that rows straddle both, its answer pyarrow's read_table of the bytes as
-    Polars takes it (pl.from_arrow); pyarrow_item_* with use_compliant_nested_type
+    rows, so that rows straddle both; pyarrow_item_* with use_compliant_nested_type
     off, the element named "item" as older writers name it; pyarrow_v2_* in V2 data
     pages; pyarrow_required, every list, element and field declared non-nullable,
-    which the levels then do not count.
+    which the levels then do not count. Each answer is Polars' read_parquet of the
+    bytes: pyarrow's own read_table refuses its files of a and b, "Expected all lists
+    to be of size=2", where an Array holding a null is written as the empty list it
+    is, which Polars and ursus read.
 
 The frames: a and b hold every shape the step reads (a list of lists, of structs, of
 Arrays, an Array of lists, a struct of lists and of structs, lists three and eight
@@ -148,10 +150,6 @@ def read_polars(data: bytes):
     return lambda: pl.read_parquet(io.BytesIO(data))
 
 
-def read_pyarrow(data: bytes):
-    return lambda: pl.from_arrow(pq.read_table(io.BytesIO(data)))
-
-
 def file_case(name: str, data: bytes, query, note: str) -> Case:
     return Case(name, {}, query, params={"parquet_b64": base64.b64encode(data).decode("ascii")}, note=note)
 
@@ -179,18 +177,18 @@ def cases() -> list[Case]:
         out.append(file_case(f"polars_{k}_groups", data, read_polars(data), "written by Polars 2.1.0, row groups of 7 rows"))
     for k, df in frames.items():
         data = pyarrow_bytes(arrow(df))
-        out.append(file_case(f"pyarrow_{k}", data, read_pyarrow(data),
+        out.append(file_case(f"pyarrow_{k}", data, read_polars(data),
                              "written by pyarrow 25.0.1 in pages of 256 bytes and row groups of 23 rows"))
     for k in ("a", "b"):
         data = pyarrow_bytes(arrow(frames[k]), use_compliant_nested_type=False)
-        out.append(file_case(f"pyarrow_item_{k}", data, read_pyarrow(data),
+        out.append(file_case(f"pyarrow_item_{k}", data, read_polars(data),
                              "written by pyarrow 25.0.1, each list's element named item"))
         data = pyarrow_bytes(arrow(frames[k]), data_page_version="2.0")
-        out.append(file_case(f"pyarrow_v2_{k}", data, read_pyarrow(data), "written by pyarrow 25.0.1 in V2 data pages"))
+        out.append(file_case(f"pyarrow_v2_{k}", data, read_polars(data), "written by pyarrow 25.0.1 in V2 data pages"))
     t = arrow(req)
     t = t.cast(pa.schema([pa.field(f.name, required(f.type), nullable=False) for f in t.schema]))
     data = pyarrow_bytes(t)
-    out.append(file_case("pyarrow_required", data, read_pyarrow(data),
+    out.append(file_case("pyarrow_required", data, read_polars(data),
                          "written by pyarrow 25.0.1, every list, element and field non-nullable"))
     for k, df in frames.items():
         out.append(Case(f"roundtrip_{k}", {"df": df}, parquet_back, note="written and read back; Polars' own round trip"))
