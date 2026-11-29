@@ -1442,6 +1442,34 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#unreleased-toward-v090" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unreleased — toward v0.9.0
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Unreleased — toward v0.9.0">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#added" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Added
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#v082-2026-11-29" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2742,6 +2770,34 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#unreleased-toward-v090" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unreleased — toward v0.9.0
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Unreleased — toward v0.9.0">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#added" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Added
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#v082-2026-11-29" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4038,6 +4094,29 @@ rule and are the last.</p>
 <p>Every step of construction has an as-built record in
 <a href="https://github.com/advenn/ursus/tree/master/context_files/"><code>context_files/</code></a>, with the measurements behind each change.
 Step numbers below point at those records.</p>
+<hr />
+<h2 id="unreleased-toward-v090">Unreleased — toward v0.9.0<a class="headerlink" href="#unreleased-toward-v090" title="Permanent link">&para;</a></h2>
+<p>On master after v0.8.2: step 554 so far, the first of v0.9's Parquet half
+(<a href="https://github.com/advenn/ursus/blob/master/context_files/v0.9-scope.md"><code>v0.9-scope.md</code></a>).</p>
+<h3 id="added">Added<a class="headerlink" href="#added" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Parquet write options for each column, and a compression level</strong> (554):
+  <code>WithCompressionLevel</code> sets the file's codec's level, as Polars'
+  <code>compression_level</code>: gzip's 0 to 9, Brotli's 0 to 11, Zstandard's 1 to 22.
+  <code>WithColumnCompression</code> and <code>WithColumnCompressionLevel</code> set one column's codec
+  and level. <code>WithColumnEncoding</code> writes one column's values in <code>ParquetPlain</code>,
+  <code>ParquetDeltaBinaryPacked</code>, <code>ParquetDeltaLengthByteArray</code>, <code>ParquetDeltaByteArray</code>
+  or <code>ParquetByteStreamSplit</code> without a dictionary, as pyarrow's <code>column_encoding</code>.
+  <code>WithColumnDictionary</code> turns a column's dictionary on or off. A column's options
+  apply to its Struct fields and List elements. A level its codec does not take, an
+  encoding a column's type cannot hold, a column the frame does not have, or an
+  encoding and a dictionary both asked for, is refused before the query runs.</li>
+<li><strong>Parquet key-value metadata, written and read</strong> (554): <code>WithParquetMetadata(kv)</code>
+  writes kv in the footer, its keys in order, as Polars' <code>metadata</code>.
+  <code>ParquetMetadata(ctx, path)</code> reads a file's, its footer walked as a scan walks it.
+  The key <code>ARROW:schema</code> is the writer's own and is refused.</li>
+</ul>
+<p>With no option, the writer writes the same file as v0.8.2.</p>
 <hr />
 <h2 id="v082-2026-11-29">v0.8.2 — 2026-11-29<a class="headerlink" href="#v082-2026-11-29" title="Permanent link">&para;</a></h2>
 <p>Everything since <code>v0.8.1</code> (2026-11-24): step 545, a far Datetime's text, and step
