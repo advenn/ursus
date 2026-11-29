@@ -215,8 +215,13 @@ func TestAnAllocationPastTheBoundFails(t *testing.T) {
 		}
 	}
 	// Twice the bound: past it, and short of the four times at which the watchdog
-	// ends the process.
-	mustFail(t, run(Limits{Alloc: 8 << 20}, allocate(16)), "allocated", "over the bound of 8388608")
+	// ends the process. Under the race detector the bound is not judged (race.go), so
+	// the same call passes; CI runs the package both ways.
+	if raceDetector {
+		mustPass(t, run(Limits{Alloc: 8 << 20}, allocate(16)))
+	} else {
+		mustFail(t, run(Limits{Alloc: 8 << 20}, allocate(16)), "allocated", "over the bound of 8388608")
+	}
 	mustPass(t, run(Limits{Alloc: 64 << 20}, allocate(1)))
 }
 
