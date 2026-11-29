@@ -39,6 +39,9 @@ type WriteOptions struct {
 
 	// Metadata is key-value metadata written in the footer (step 554).
 	Metadata map[string]string
+
+	// FieldIDs are the field IDs of columns and nested fields (step 555).
+	FieldIDs []FieldID
 }
 
 // DefaultWriteOptions returns Snappy, 128k-row groups, statistics on.
@@ -79,9 +82,13 @@ type Writer struct {
 func NewWriter(w io.Writer, s *dtype.Schema, o WriteOptions) (*Writer, error) {
 	o = o.normalise()
 
+	ids, err := writeIDs(s, o.FieldIDs)
+	if err != nil {
+		return nil, err
+	}
 	nodes := make(schema.FieldList, s.Len())
 	for i, f := range s.All() {
-		n, err := toNode(f)
+		n, err := toNode(f, []string{f.Name}, ids)
 		if err != nil {
 			return nil, err
 		}

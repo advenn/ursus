@@ -19,7 +19,7 @@ Step numbers below point at those records.
 
 ## Unreleased — toward v0.9.0
 
-On master after v0.8.2: step 554 so far, the first of v0.9's Parquet half
+On master after v0.8.2: steps 554 and 555 so far, the first of v0.9's Parquet half
 ([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
 
 ### Added
@@ -39,6 +39,14 @@ On master after v0.8.2: step 554 so far, the first of v0.9's Parquet half
   writes kv in the footer, its keys in order, as Polars' `metadata`.
   `ParquetMetadata(ctx, path)` reads a file's, its footer walked as a scan walks it.
   The key `ARROW:schema` is the writer's own and is refused.
+
+- **Parquet field IDs, written and read** (555): `WithParquetFieldIDs(ids...)`
+  writes each `ParquetFieldID{Path, ID}` on the column or nested field its path
+  names: a column's name, then a Struct field's or `"element"` for a List's element.
+  `ParquetFieldIDs(ctx, path)` reads a file's, in both list layouts. Apache Iceberg
+  names columns by these IDs. A frame does not carry them: to keep a file's, read
+  them and write them back. A negative ID, an ID or a path given twice, or a path the
+  frame does not have, is refused before the query runs.
 
 With no option, the writer writes the same file as v0.8.2.
 

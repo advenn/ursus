@@ -454,6 +454,30 @@ func WithParquetMetadata(kv map[string]string) ParquetWriteOption {
 	}
 }
 
+// ParquetFieldID is a Parquet field ID and the path of the column or nested field it
+// is the ID of: the column's name, then a Struct field's name, or "element" for a
+// List's or an Array's element. Apache Iceberg names a column by its ID, so the column
+// keeps it through a rename. New in 0.9.0.
+type ParquetFieldID = parquet.FieldID
+
+// ParquetFieldIDs is the field IDs a Parquet file's schema holds, read from its
+// footer, each node that has one, in the schema's order; no row group is read. A
+// List's repeated group between the List and its element is not reported. The footer
+// is walked as a scan walks it, so a corrupt one is an ErrIO. New in 0.9.0.
+func ParquetFieldIDs(ctx context.Context, path string) ([]ParquetFieldID, error) {
+	return parquet.New([]parquet.Opener{fileOpener(path)}, path, parquet.DefaultOptions()).FieldIDs(ctx)
+}
+
+// WithParquetFieldIDs writes ids as the field IDs of the columns and nested fields
+// their paths name; every other node has none. A path the frame does not have, a
+// negative ID, and a path or an ID given twice, are refused before the query runs.
+// Each call adds its IDs. A frame does not carry the IDs of the file it was read
+// from: to keep them, read them with ParquetFieldIDs and write them here. New in
+// 0.9.0.
+func WithParquetFieldIDs(ids ...ParquetFieldID) ParquetWriteOption {
+	return func(o *parquet.WriteOptions) { o.FieldIDs = append(o.FieldIDs, ids...) }
+}
+
 // ParquetMetadata is a Parquet file's key-value metadata, read from its footer; no
 // row group is read. The footer is walked as a scan walks it, so a corrupt one is an
 // ErrIO. A key the footer holds more than once answers its last value, and a key of
