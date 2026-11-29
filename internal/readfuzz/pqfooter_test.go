@@ -298,3 +298,37 @@ func TestASchemaClaimingMoreChildrenThanItHoldsIsRefused(t *testing.T) {
 	}
 	t.Logf("%d files refused", len(inputs))
 }
+
+// TestARowGroupMissingAColumnChunkIsRefused (step 521): a footer whose one row group
+// lists no column chunk for a schema of one column. pyarrow 25.0.1 refuses such a
+// file ("The file only has 0 columns"), and DuckDB 1.5.5 its footer. In each kind of
+// chunk's file (pqIndexKinds), whose honest twin reads, the read on one thread and on
+// four and Count are refused as corrupt, an I/O error, within fuzzcheck's bounds.
+func TestARowGroupMissingAColumnChunkIsRefused(t *testing.T) {
+	ctx := t.Context()
+	for _, k := range pqIndexKinds() {
+		pages := []pqPage{k.dict(), k.data(pqRLEDict, pqIndexRun(k.present, 1)), k.plain(k.values[0])}
+		if _, err := ursus.ScanParquetBytes(k.file(pages...), "honest.parquet").Collect(ctx); err != nil {
+			t.Fatalf("%s: the honest file: %v", k.name, err)
+		}
+		f := k
+		f.shape.noChunk = true
+		b := f.file(pages...)
+		fuzzcheck.Run(t, limits(len(b)), func() error {
+			lf := ursus.ScanParquetBytes(b, "chunks.parquet")
+			errs := map[string]error{}
+			for _, threads := range []int{1, 4} {
+				_, errs[fmt.Sprint("the read on ", threads, " threads")] = lf.Collect(ctx, ursus.WithThreads(threads))
+			}
+			_, errs["Count"] = lf.Count(ctx)
+			var all []error
+			for what, err := range errs {
+				if err == nil || !errors.Is(err, ursus.ErrIO) || !strings.Contains(err.Error(), "corrupt") {
+					t.Errorf("%s: %s answered %v, not a corrupt file", k.name, what, err)
+				}
+				all = append(all, err)
+			}
+			return errors.Join(all...)
+		})
+	}
+}
