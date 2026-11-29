@@ -55,7 +55,9 @@ GROUPS = ["expressions", "format", "numodds", "rollmore", "dtmore",
           # step 522, an Arrow IPC file with a Null column
           "ipcnull",
           # step 528, a Zstandard frame's window
-          "zstdwindow"]
+          "zstdwindow",
+          # step 556, nested Parquet columns at any depth
+          "parquetnested"]
 
 
 @dataclass

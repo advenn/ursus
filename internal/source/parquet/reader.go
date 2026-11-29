@@ -256,6 +256,25 @@ func openColumnIn(full *dtype.Schema, fv fileView, rg *file.RowGroupReader,
 		return &constReader{v: data.NewNull(f.Name, f.Type, 1)}, nil
 	}
 
+	// The chunk arrow-go's column reader decodes, its pages read through
+	// checkedPages (step 517). Opening it reads the chunk's first bytes, and a
+	// ReaderAt short of them answers io.EOF, which the engine takes for the end of
+	// the scan: uerr.Truncated makes it a read cut short (step 534).
+	checked := func(ci int) (file.ColumnChunkReader, error) {
+		cr, err := checkedColumn(rg, ci, fv.pf.MetaData().Schema.Column(ci), fv.mem, fv.pf.BufferPool())
+		if err != nil {
+			return nil, uerr.Wrap(uerr.Truncated(err), uerr.KindIO, "scan_parquet",
+				"opening column %q of %s", f.Name, fv.name)
+		}
+		return cr, nil
+	}
+	// chunk is that reader of leaf ci, its encodings checked first.
+	chunk := func(ci int) (file.ColumnChunkReader, error) {
+		if err := checkEncodings(rgMeta, ci, f.Name); err != nil {
+			return nil, err
+		}
+		return checked(ci)
+	}
 	// dt is passed in rather than read off f, because a struct's fields each have
 	// their own type and the leaf reader is what decodes them.
 	leafReader := func(ci int, dt dtype.DataType) (colReader, error) {
@@ -271,19 +290,26 @@ func openColumnIn(full *dtype.Schema, fv fileView, rg *file.RowGroupReader,
 			boundHeaders(pr, rgMeta, ci)
 			return newOwnColReader(pr, desc, dt)
 		}
-		// The chunk arrow-go's column reader decodes, its pages read through
-		// checkedPages (step 517). Opening it reads the chunk's first bytes, and a
-		// ReaderAt short of them answers io.EOF, which the engine takes for the end of
-		// the scan: uerr.Truncated makes it a read cut short (step 534).
-		cr, err := checkedColumn(rg, ci, fv.pf.MetaData().Schema.Column(ci), fv.mem, fv.pf.BufferPool())
+		cr, err := checked(ci)
 		if err != nil {
-			return nil, uerr.Wrap(uerr.Truncated(err), uerr.KindIO, "scan_parquet",
-				"opening column %q of %s", f.Name, fv.name)
+			return nil, err
 		}
 		return newColReader(cr, fv.pf.MetaData().Schema.Column(ci), dt)
 	}
 
 	leaves := fv.lay.leaves[p.field]
+	if fv.lay.shapes != nil && fv.lay.shapes[p.field] != nil {
+		// Nested deeper than listCol and structCol read (step 556), in the file's own
+		// type, and widened where the schema's is wider.
+		c, err := newDeepReader(f.Name, fv.lay.shapes[p.field], leaves, fv.pf.MetaData().Schema, chunk)
+		if err != nil {
+			return nil, err
+		}
+		if fv.lay.from != nil && fv.lay.from[p.field] != nil {
+			return &castReader{inner: c, to: f.Type}, nil
+		}
+		return c, nil
+	}
 	if fv.lay.from != nil && fv.lay.from[p.field] != nil {
 		// Read as the file holds it, and widened (step 348).
 		c, err := leafReader(leaves[0], *fv.lay.from[p.field])

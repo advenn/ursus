@@ -12,6 +12,9 @@ on:
       - 'testdata/oracle/**'
       - 'bench/scripts/oracle/**'
       - '.github/workflows/oracle.yml'
+      # The nested job reads ursus's own Parquet files (step 556).
+      - 'internal/source/parquet/**'
+      - 'oracle_parquetnested_test.go'
   workflow_dispatch:
 
 # A newer push to a pull request cancels the run it supersedes (step 540); a run by
@@ -39,5 +42,49 @@ jobs:
       - name: record every group under Polars 2.1.0
         run: python -m bench.scripts.oracle
 
+      # A group recorded and not committed is caught too (step 556): git diff passes
+      # over a file git does not track.
       - name: every recorded answer is Polars 2.1.0's
-        run: git diff --exit-code -- testdata/oracle
+        run: |
+          git diff --exit-code -- testdata/oracle
+          test -z "$(git status --porcelain -- testdata/oracle)"
+
+      # What the run recorded, so a new or changed group can be taken from it.
+      - name: the recordings
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: oracle-recordings
+          path: testdata/oracle/*.json
+
+  nested:
+    # Step 556: each frame of the parquetnested group's roundtrip cases, written by
+    # ursus, read back by pyarrow 25.0.1 and by Polars 2.1.0 as the frame it is, which
+    # the recorded job cannot ask, recording only what Polars answers.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GOEXPERIMENT: simd
+      GOAMD64: v3
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.0'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: bench/scripts/oracle/requirements.txt
+
+      - run: pip install -r bench/scripts/oracle/requirements.txt
+
+      - name: ursus writes each frame
+        env:
+          URSUS_NESTED_OUT: ${{ runner.temp }}/nested
+        run: go test -count=1 -run '^TestParquetNestedForPyarrow$' .
+
+      - name: pyarrow and Polars read each file
+        run: python -m bench.scripts.oracle.read_ursus_nested "${{ runner.temp }}/nested"

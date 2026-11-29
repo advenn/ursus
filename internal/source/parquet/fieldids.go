@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/schema"
 
 	"github.com/advenn/ursus/dtype"
@@ -44,13 +45,15 @@ func (s *Source) FieldIDs(ctx context.Context) (ids []FieldID, err error) {
 
 // fieldIDsOf is the field IDs below root. A LIST-annotated group's element is the one
 // field of its repeated group, in the standard three-level layout, or the repeated
-// node itself in the two-level one; its path segment is "element", and the repeated
-// group between holds no ID ursus reports. Any other group's children are named by
-// their names.
+// node itself in the two-level one (twoLevel); its path segment is "element", and the
+// repeated group between holds no ID ursus reports. A repeated group outside a LIST
+// is a list of itself, so its fields are its element's (step 556). Any other group's
+// children are named by their names.
 func fieldIDsOf(root *schema.GroupNode) []FieldID {
 	var out []FieldID
-	var walk func(n schema.Node, path []string)
-	walk = func(n schema.Node, path []string) {
+	// element is whether n is a list's element, a two-level list's repeated node.
+	var walk func(n schema.Node, path []string, element bool)
+	walk = func(n schema.Node, path []string, element bool) {
 		if id := n.FieldID(); id >= 0 {
 			out = append(out, FieldID{Path: path, ID: id})
 		}
@@ -59,21 +62,24 @@ func fieldIDsOf(root *schema.GroupNode) []FieldID {
 			return
 		}
 		if isListGroup(g) && g.NumFields() == 1 {
-			el := g.Field(0)
-			if rg, ok := el.(*schema.GroupNode); ok && rg.NumFields() == 1 {
-				el = rg.Field(0)
+			el, two := g.Field(0), true
+			if rg, ok := el.(*schema.GroupNode); ok && !twoLevel(rg) {
+				el, two = rg.Field(0), false
 			}
-			walk(el, slices.Concat(path, []string{elementSegment}))
+			walk(el, slices.Concat(path, []string{elementSegment}), two)
 			return
+		}
+		if g.RepetitionType() == parquet.Repetitions.Repeated && !element {
+			path = slices.Concat(path, []string{elementSegment})
 		}
 		for i := range g.NumFields() {
 			c := g.Field(i)
-			walk(c, slices.Concat(path, []string{c.Name()}))
+			walk(c, slices.Concat(path, []string{c.Name()}), false)
 		}
 	}
 	for i := range root.NumFields() {
 		c := root.Field(i)
-		walk(c, []string{c.Name()})
+		walk(c, []string{c.Name()}, false)
 	}
 	return out
 }

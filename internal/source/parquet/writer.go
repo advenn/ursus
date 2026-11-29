@@ -228,56 +228,24 @@ type leafData struct {
 // A null or empty list still contributes one level and no value: the levels say
 // what is absent, and the values hold only what is present, which is how the
 // reader's level machine — listCol's four states — reads them back.
+//
+// Nested deeper, the same holds at every node (step 556): each OPTIONAL node adds one
+// to the definition level where it is present, a list's repeated group one more where
+// it holds an element, and that group one to the repetition level of every element
+// after its list's first. shredder walks a row down the column's tree.
 func shred(c *data.Column) []leafData {
 	n := c.Len()
-	switch c.DType().ID() {
-	case dtype.TypeStruct:
-		var out []leafData
-		for _, f := range c.Fields() {
-			l := leafData{col: f, defs: make([]int16, n)}
-			for row := range n {
-				switch {
-				case !c.IsValid(row):
-					l.defs[row] = 0
-				case !f.IsValid(row):
-					l.defs[row] = 1
-				default:
-					l.defs[row] = 2
-					l.rows = append(l.rows, row)
-				}
-			}
-			out = append(out, l)
+	if c.DType().IsNested() {
+		s := &shredder{}
+		root := s.plan(c, false)
+		for row := range n {
+			s.value(root, row, 0, 0, 0)
+		}
+		out := make([]leafData, len(s.leaves))
+		for i, l := range s.leaves {
+			out[i] = *l
 		}
 		return out
-
-	case dtype.TypeList, dtype.TypeArray:
-		acc := c.Lists()
-		child := acc.Child()
-		l := leafData{col: child, defs: make([]int16, 0, n), reps: make([]int16, 0, n)}
-		for row := range n {
-			start, end, _ := acc.Get(row)
-			switch {
-			case !c.IsValid(row):
-				l.defs, l.reps = append(l.defs, 0), append(l.reps, 0)
-			case start == end:
-				l.defs, l.reps = append(l.defs, 1), append(l.reps, 0)
-			default:
-				for k := start; k < end; k++ {
-					rep := int16(1)
-					if k == start {
-						rep = 0
-					}
-					l.reps = append(l.reps, rep)
-					if child.IsValid(int(k)) {
-						l.defs = append(l.defs, 3)
-						l.rows = append(l.rows, int(k))
-					} else {
-						l.defs = append(l.defs, 2)
-					}
-				}
-			}
-		}
-		return []leafData{l}
 	}
 
 	l := leafData{col: c, defs: make([]int16, n)}
@@ -288,6 +256,89 @@ func shred(c *data.Column) []leafData {
 		}
 	}
 	return []leafData{l}
+}
+
+// shredNode is a node of a nested column as shredder walks it: a Struct's fields, a
+// List's or an Array's element, or a leaf.
+type shredNode struct {
+	col   *data.Column
+	lists data.ListAccessor // a List's or an Array's
+	list  bool
+	kids  []*shredNode
+	leaf  *leafData
+	// repeated is whether a leaf is under a list, and has repetition levels.
+	repeated bool
+}
+
+type shredder struct{ leaves []*leafData }
+
+// plan is the tree of c, its leaves in the order toNode writes them.
+func (s *shredder) plan(c *data.Column, repeated bool) *shredNode {
+	n := &shredNode{col: c, repeated: repeated}
+	switch dt := c.DType(); {
+	case dt.ID() == dtype.TypeStruct:
+		for _, f := range c.Fields() {
+			n.kids = append(n.kids, s.plan(f, repeated))
+		}
+	case dt.IsListLike():
+		n.list, n.lists = true, c.Lists()
+		n.kids = []*shredNode{s.plan(n.lists.Child(), true)}
+	default:
+		n.leaf = &leafData{col: c}
+		s.leaves = append(s.leaves, n.leaf)
+	}
+	return n
+}
+
+// value shreds row i of n, whose parent is present at the definition level def, the
+// first level it gives at the repetition level rep, under rl lists.
+func (s *shredder) value(n *shredNode, i int, def, rep, rl int16) {
+	if !n.col.IsValid(i) {
+		s.absent(n, def, rep)
+		return
+	}
+	def++ // n itself, OPTIONAL
+	switch {
+	case n.leaf != nil:
+		n.emit(def, rep)
+		n.leaf.rows = append(n.leaf.rows, i)
+	case n.list:
+		start, end, _ := n.lists.Get(i)
+		if start == end {
+			s.absent(n.kids[0], def, rep)
+			return
+		}
+		for k := start; k < end; k++ {
+			r := rl + 1
+			if k == start {
+				r = rep
+			}
+			// def+1: the repeated group, which holds an element.
+			s.value(n.kids[0], int(k), def+1, r, rl+1)
+		}
+	default:
+		for _, k := range n.kids {
+			s.value(k, i, def, rep, rl)
+		}
+	}
+}
+
+// absent gives every leaf under n the one level of a value that stops above it.
+func (s *shredder) absent(n *shredNode, def, rep int16) {
+	if n.leaf != nil {
+		n.emit(def, rep)
+		return
+	}
+	for _, k := range n.kids {
+		s.absent(k, def, rep)
+	}
+}
+
+func (n *shredNode) emit(def, rep int16) {
+	n.leaf.defs = append(n.leaf.defs, def)
+	if n.repeated {
+		n.leaf.reps = append(n.leaf.reps, rep)
+	}
 }
 
 func (w *Writer) flush() error {

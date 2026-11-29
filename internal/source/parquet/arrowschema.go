@@ -28,17 +28,30 @@ import (
 // flatbuffers has no verifier in Go to check. So the schema is walked by arrowmeta,
 // every offset and length checked against its bytes, and a count they cannot hold
 // refused (step 519, which moved step 510's walk there for the IPC readers too), for
-// the two facts wanted of each top-level field: a FixedSizeList's size, and whether
-// it is a dictionary of text.
+// the two facts wanted of each field: a FixedSizeList's size, and whether it is a
+// dictionary of text.
+//
+// A FixedSizeList is seen at any depth since step 556, inside a List or a Struct, as
+// nested columns are read at any depth; a dictionary of text only at the top, as
+// before: a Categorical inside a nested column is written as its text and read so.
 
 // arrowSchemaKey is the footer key Arrow's writers keep their schema under.
 const arrowSchemaKey = "ARROW:schema"
 
-// arraysOf is the size of each top-level column the footer's Arrow schema calls a
-// FixedSizeList, by name, and -1 for each it calls a dictionary of text, a
-// Categorical (step 352); nil without one. A schema that does not decode is passed
-// over: the Parquet types stand.
-func arraysOf(kv metadata.KeyValueMetadata) map[string]int {
+// arrowHint is what the footer's Arrow schema says of one field that its Parquet type
+// cannot: size is a FixedSizeList's size, categorical for a dictionary of text, and 0
+// for neither; kids are the same of its children, in order (step 556).
+type arrowHint struct {
+	typ  arrowmeta.Type
+	size int
+	name string
+	kids []arrowHint
+}
+
+// arraysOf is the hint of each top-level column of the footer's Arrow schema, by
+// name; nil without one. A schema that does not decode is passed over: the Parquet
+// types stand.
+func arraysOf(kv metadata.KeyValueMetadata) map[string]arrowHint {
 	v := kv.FindValue(arrowSchemaKey)
 	if v == nil {
 		return nil
@@ -49,46 +62,130 @@ func arraysOf(kv metadata.KeyValueMetadata) map[string]int {
 			return nil
 		}
 	}
-	out, _ := sizesOf(raw)
+	out, _ := hintsOf(raw)
 	return out
 }
 
-// sizesOf is arraysOf's answer for raw, the Arrow schema's bytes, an IPC stream whose
+// hintsOf is arraysOf's answer for raw, the Arrow schema's bytes, an IPC stream whose
 // first message is the schema: ok is false where arrowmeta refuses them.
-func sizesOf(raw []byte) (_ map[string]int, ok bool) {
+func hintsOf(raw []byte) (_ map[string]arrowHint, ok bool) {
 	fields, err := arrowmeta.SchemaFields(raw)
 	if err != nil {
 		return nil, false
 	}
-	var out map[string]int
+	out := make(map[string]arrowHint, len(fields))
 	for _, f := range fields {
-		size := 0
-		switch {
-		case f.Type == arrowmeta.TypeFixedSizeList:
-			size = int(f.ListSize)
-		case f.Dictionary && (f.Type == arrowmeta.TypeUtf8 || f.Type == arrowmeta.TypeLargeUtf8 ||
-			f.Type == arrowmeta.TypeUtf8View):
-			size = categorical
+		out[f.Name] = hintOf(f)
+	}
+	return out, true
+}
+
+func hintOf(f arrowmeta.Field) arrowHint {
+	h := arrowHint{typ: f.Type, name: f.Name}
+	switch {
+	case f.Type == arrowmeta.TypeFixedSizeList:
+		h.size = int(f.ListSize)
+	case f.Dictionary && (f.Type == arrowmeta.TypeUtf8 || f.Type == arrowmeta.TypeLargeUtf8 ||
+		f.Type == arrowmeta.TypeUtf8View):
+		h.size = categorical
+	}
+	if len(f.Children) > 0 {
+		h.kids = make([]arrowHint, len(f.Children))
+		for i, c := range f.Children {
+			h.kids[i] = hintOf(c)
 		}
-		if size != 0 {
+	}
+	return h
+}
+
+// sizesOf is the size of each top-level column the footer's Arrow schema in raw calls
+// a FixedSizeList, by name, and categorical for each it calls a dictionary of text, a
+// Categorical (step 352); ok is false where arrowmeta refuses the bytes.
+func sizesOf(raw []byte) (_ map[string]int, ok bool) {
+	hints, ok := hintsOf(raw)
+	if !ok {
+		return nil, false
+	}
+	var out map[string]int
+	for name, h := range hints {
+		if h.size != 0 {
 			if out == nil {
 				out = make(map[string]int)
 			}
-			out[f.Name] = size
+			out[name] = h.size
 		}
 	}
 	return out, true
 }
 
-// categorical marks, in arraysOf, a column the footer calls a dictionary of text.
+// categorical marks, in an arrowHint, a column the footer calls a dictionary of text.
 const categorical = -1
 
-// hasArray reports whether s holds an Array or a Categorical at its top level, which
-// the footer's Arrow schema names.
+// withHint is dt as the footer's Arrow schema h has it: a List it calls a
+// FixedSizeList an Array of its size, at any depth (step 556), and, at the top only, a
+// String it calls a dictionary of text a Categorical. A child is followed only where
+// the Arrow field is of dt's kind and, in a Struct, of its fields' names: a schema
+// that disagrees with the Parquet types is passed over there, and they stand.
+func withHint(dt dtype.DataType, h arrowHint, top bool) dtype.DataType {
+	switch {
+	case dt.ID() == dtype.TypeString && top && h.size == categorical:
+		return dtype.Categorical
+	case dt.ID() == dtype.TypeList:
+		inner := dt.Inner()
+		switch h.typ {
+		case arrowmeta.TypeList, arrowmeta.TypeLargeList, arrowmeta.TypeFixedSizeList,
+			arrowmeta.TypeListView, arrowmeta.TypeLargeListView:
+			if len(h.kids) == 1 {
+				inner = withHint(inner, h.kids[0], false)
+			}
+		}
+		if h.typ == arrowmeta.TypeFixedSizeList && h.size > 0 {
+			return dtype.Array(inner, h.size)
+		}
+		return dtype.List(inner)
+	case dt.ID() == dtype.TypeStruct && h.typ == arrowmeta.TypeStruct:
+		fs := dt.Fields()
+		if len(h.kids) != len(fs) {
+			return dt
+		}
+		out := make([]dtype.Field, len(fs))
+		for i, f := range fs {
+			if h.kids[i].name != f.Name {
+				return dt
+			}
+			f.Type = withHint(f.Type, h.kids[i], false)
+			out[i] = f
+		}
+		return dtype.Struct(out...)
+	}
+	return dt
+}
+
+// hasArray reports whether s holds an Array at any depth, or a Categorical at its top
+// level, which the footer's Arrow schema names. A Categorical inside a nested column
+// alone writes none, as before step 556: it is written as its text.
 func hasArray(s *dtype.Schema) bool {
 	for _, f := range s.All() {
-		if f.Type.ID() == dtype.TypeArray || f.Type.ID() == dtype.TypeCategorical {
+		if f.Type.ID() == dtype.TypeCategorical || holdsArray(f.Type) {
 			return true
+		}
+	}
+	return false
+}
+
+// holdsArray reports whether dt is an Array or holds one, in a field or as an
+// element.
+func holdsArray(dt dtype.DataType) bool {
+	switch {
+	case dt.ID() == dtype.TypeArray:
+		return true
+	case dt.IsListLike():
+		return holdsArray(dt.Inner())
+	case dt.ID() == dtype.TypeStruct:
+		for _, f := range dt.Fields() {
+			if holdsArray(f.Type) {
+				return true
+			}
 		}
 	}
 	return false

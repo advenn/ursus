@@ -84,12 +84,17 @@ func writeNested(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// meta is a struct whose field is itself a group, which is what keeps this file
-	// containing something unreadable now that `user` can be read. Step 29 removed
-	// `tags` from that role and step 34 removed `user`; the guarantee being defended
-	// — a column that cannot be read is refused rather than silently dropped — has
-	// outlived both.
-	inner, err := schema.NewGroupNode("inner", opt, schema.FieldList{i64("x", opt)}, -1)
+	// meta is a struct whose field is a group holding a BSON leaf, a type ursus does
+	// not read, which is what keeps this file containing something unreadable now that
+	// `user` can be read. Step 29 removed `tags` from that role, step 34 removed
+	// `user`, and step 556, which reads a struct of a struct, removed meta's own shape;
+	// the guarantee being defended — a column that cannot be read is refused rather
+	// than silently dropped — has outlived each.
+	bson, err := schema.NewPrimitiveNodeLogical("x", opt, schema.BSONLogicalType{}, parquet.Types.ByteArray, -1, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner, err := schema.NewGroupNode("inner", opt, schema.FieldList{bson}, -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,8 +169,8 @@ func writeNested(t *testing.T) string {
 		}
 	})
 	write(func(cw file.ColumnChunkWriter) { // meta.inner.x, def 3 = all present
-		_, err := cw.(*file.Int64ColumnChunkWriter).WriteBatch(
-			[]int64{30, 31, 32}, []int16{3, 3, 3}, nil)
+		_, err := cw.(*file.ByteArrayColumnChunkWriter).WriteBatch(
+			[]parquet.ByteArray{[]byte("p"), []byte("q"), []byte("r")}, []int16{3, 3, 3}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -273,8 +278,9 @@ func TestNestedFileReadsItsFlatColumns(t *testing.T) {
 //
 // The list has been shrinking as the arc progressed: `tags` left it in step 29 when
 // a List of fixed-width elements became readable, and `user` left it in step 34 when
-// a Struct of flat fields did. `meta` is a struct of a struct — the reader's leaf
-// readers have no level machine for that — and it is what keeps this test honest.
+// a Struct of flat fields did. `meta` is a struct of a struct, read since step 556,
+// whose leaf is BSON, which ursus does not read — and it is what keeps this test
+// honest.
 func TestNestedColumnIsRefusedNotHidden(t *testing.T) {
 	for _, col := range []string{"meta"} {
 		t.Run(col, func(t *testing.T) {

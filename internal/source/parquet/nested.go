@@ -377,7 +377,7 @@ func (e *boolElems) finish(name string, _ dtype.DataType) *data.Column {
 // to the list. count() returns the second, which is why it is len(offs)-1 and not
 // len(chars).
 type byteArrayElems struct {
-	cr *file.ByteArrayColumnChunkReader
+	cr byteArrayReader
 
 	vals []parquet.ByteArray
 	vpos int
