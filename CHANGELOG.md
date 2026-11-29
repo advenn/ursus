@@ -17,6 +17,33 @@ Step numbers below point at those records.
 
 ---
 
+## Unreleased — toward v0.9.0
+
+On master after v0.8.2: step 554 so far, the first of v0.9's Parquet half
+([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
+
+### Added
+
+- **Parquet write options for each column, and a compression level** (554):
+  `WithCompressionLevel` sets the file's codec's level, as Polars'
+  `compression_level`: gzip's 0 to 9, Brotli's 0 to 11, Zstandard's 1 to 22.
+  `WithColumnCompression` and `WithColumnCompressionLevel` set one column's codec
+  and level. `WithColumnEncoding` writes one column's values in `ParquetPlain`,
+  `ParquetDeltaBinaryPacked`, `ParquetDeltaLengthByteArray`, `ParquetDeltaByteArray`
+  or `ParquetByteStreamSplit` without a dictionary, as pyarrow's `column_encoding`.
+  `WithColumnDictionary` turns a column's dictionary on or off. A column's options
+  apply to its Struct fields and List elements. A level its codec does not take, an
+  encoding a column's type cannot hold, a column the frame does not have, or an
+  encoding and a dictionary both asked for, is refused before the query runs.
+- **Parquet key-value metadata, written and read** (554): `WithParquetMetadata(kv)`
+  writes kv in the footer, its keys in order, as Polars' `metadata`.
+  `ParquetMetadata(ctx, path)` reads a file's, its footer walked as a scan walks it.
+  The key `ARROW:schema` is the writer's own and is refused.
+
+With no option, the writer writes the same file as v0.8.2.
+
+---
+
 ## v0.8.2 — 2026-11-29
 
 Everything since `v0.8.1` (2026-11-24): step 545, a far Datetime's text, and step
