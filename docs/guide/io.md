@@ -137,6 +137,10 @@ each without a dictionary) and `WithColumnDictionary(name, on)`. An option the f
 or its codec cannot take is refused before the query runs.
 `WithParquetMetadata(map[string]string{...})` writes key-value metadata in the
 footer, and `ParquetMetadata(ctx, path)` reads a file's back.
+`WithParquetFieldIDs(ursus.ParquetFieldID{Path: []string{"a"}, ID: 1}, ...)` writes
+field IDs, the names Apache Iceberg gives columns, on a column, a Struct's field
+(`{"s", "x"}`) or a List's element (`{"l", "element"}`), and `ParquetFieldIDs(ctx,
+path)` reads a file's.
 
 *New in 0.6.7:* `ScanParquet(dir)` reads every file below a directory as one frame,
 as Polars' `scan_parquet` does, and reads a hive dataset's partitions: each directory

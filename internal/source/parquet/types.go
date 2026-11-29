@@ -42,6 +42,8 @@
 package parquet
 
 import (
+	"slices"
+
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/schema"
 
@@ -248,16 +250,17 @@ func unsupportedColumn(c *schema.Column, format string, args ...any) *uerr.Error
 // is a property of the batch in hand rather than a guarantee about the data — a
 // filter that happens to remove every null would otherwise write a file that
 // rejects the same data tomorrow.
-func toNode(f dtype.Field) (schema.Node, error) {
+func toNode(f dtype.Field, path []string, ids fieldIDs) (schema.Node, error) {
 	rep := parquet.Repetitions.Optional
 	name := f.Name
+	id := ids.of(path) // its field ID, or -1 (step 555)
 
 	// The nested shapes the reader reads, and only those: a List of a primitive in
 	// the standard three-level encoding, and a Struct of primitive fields. Each was
 	// refused until step 81, so a file ursus read it could not write back.
 	switch f.Type.ID() {
 	case dtype.TypeList, dtype.TypeArray, dtype.TypeStruct:
-		return nestedNode(f)
+		return nestedNode(f, path, ids)
 	}
 
 	switch f.Type.ID() {
@@ -265,40 +268,40 @@ func toNode(f dtype.Field) (schema.Node, error) {
 		// Parquet's NULL logical type, on INT32 as PyArrow and Polars put it: every
 		// row has definition level 0 and there are no values (audit.md I18).
 		return schema.NewPrimitiveNodeLogical(name, rep, schema.NullLogicalType{},
-			parquet.Types.Int32, -1, -1)
+			parquet.Types.Int32, -1, id)
 	case dtype.TypeBool:
-		return schema.NewPrimitiveNode(name, rep, parquet.Types.Boolean, -1, -1)
+		return schema.NewPrimitiveNode(name, rep, parquet.Types.Boolean, id, -1)
 	case dtype.TypeFloat32:
-		return schema.NewPrimitiveNode(name, rep, parquet.Types.Float, -1, -1)
+		return schema.NewPrimitiveNode(name, rep, parquet.Types.Float, id, -1)
 	case dtype.TypeFloat64:
-		return schema.NewPrimitiveNode(name, rep, parquet.Types.Double, -1, -1)
+		return schema.NewPrimitiveNode(name, rep, parquet.Types.Double, id, -1)
 	case dtype.TypeString, dtype.TypeCategorical:
 		// A Categorical as its text, for now (step 351).
 		return schema.NewPrimitiveNodeLogical(name, rep,
-			schema.StringLogicalType{}, parquet.Types.ByteArray, -1, -1)
+			schema.StringLogicalType{}, parquet.Types.ByteArray, -1, id)
 	case dtype.TypeBinary:
-		return schema.NewPrimitiveNode(name, rep, parquet.Types.ByteArray, -1, -1)
+		return schema.NewPrimitiveNode(name, rep, parquet.Types.ByteArray, id, -1)
 	case dtype.TypeDate:
 		return schema.NewPrimitiveNodeLogical(name, rep,
-			schema.DateLogicalType{}, parquet.Types.Int32, -1, -1)
+			schema.DateLogicalType{}, parquet.Types.Int32, -1, id)
 
 	case dtype.TypeInt8, dtype.TypeInt16, dtype.TypeInt32,
 		dtype.TypeUint8, dtype.TypeUint16, dtype.TypeUint32:
 		return schema.NewPrimitiveNodeLogical(name, rep,
 			schema.NewIntLogicalType(int8(f.Type.BitWidth()), isSigned(f.Type)),
-			parquet.Types.Int32, -1, -1)
+			parquet.Types.Int32, -1, id)
 
 	case dtype.TypeInt64, dtype.TypeUint64:
 		return schema.NewPrimitiveNodeLogical(name, rep,
 			schema.NewIntLogicalType(64, isSigned(f.Type)),
-			parquet.Types.Int64, -1, -1)
+			parquet.Types.Int64, -1, id)
 
 	case dtype.TypeDecimal:
 		// FIXED_LEN_BYTE_ARRAY(16) holds the full 128-bit range for any precision
 		// ursus accepts, and avoids having to pick INT32 or INT64 by precision.
 		return schema.NewPrimitiveNodeLogical(name, rep,
 			schema.NewDecimalLogicalType(int32(f.Type.Precision()), int32(f.Type.Scale())),
-			parquet.Types.FixedLenByteArray, 16, -1)
+			parquet.Types.FixedLenByteArray, 16, id)
 
 	case dtype.TypeInt128:
 		// DECIMAL(38, 0) on FLBA(16) — a scale-zero decimal IS an integer, and it is
@@ -315,7 +318,7 @@ func toNode(f dtype.Field) (schema.Node, error) {
 		// them — an asymmetry that is documented rather than hidden.
 		return schema.NewPrimitiveNodeLogical(name, rep,
 			schema.NewDecimalLogicalType(38, 0),
-			parquet.Types.FixedLenByteArray, 16, -1)
+			parquet.Types.FixedLenByteArray, 16, id)
 
 	case dtype.TypeDatetime:
 		u, ok := parquetTimeUnit(f.Type.TimeUnit())
@@ -327,7 +330,7 @@ func toNode(f dtype.Field) (schema.Node, error) {
 		// labelled UTC; naive and UTC both round-trip exactly.
 		return schema.NewPrimitiveNodeLogical(name, rep,
 			schema.NewTimestampLogicalType(f.Type.TimeZone() != "", u),
-			parquet.Types.Int64, -1, -1)
+			parquet.Types.Int64, -1, id)
 
 	case dtype.TypeTime:
 		u, ok := parquetTimeUnit(f.Type.TimeUnit())
@@ -342,7 +345,7 @@ func toNode(f dtype.Field) (schema.Node, error) {
 			phys = parquet.Types.Int32
 		}
 		return schema.NewPrimitiveNodeLogical(name, rep,
-			schema.NewTimeLogicalType(false, u), phys, -1, -1)
+			schema.NewTimeLogicalType(false, u), phys, -1, id)
 
 	default:
 		// Duration stays refused ON PURPOSE rather than for lack of work: Parquet has
@@ -372,7 +375,7 @@ func toNode(f dtype.Field) (schema.Node, error) {
 // A Struct of no fields, at any depth, is refused first, as Polars refuses it (step
 // 518): it would be a group of no columns, which Parquet has not, and no leaf would
 // carry its rows.
-func nestedNode(f dtype.Field) (schema.Node, error) {
+func nestedNode(f dtype.Field, path []string, ids fieldIDs) (schema.Node, error) {
 	if holdsEmptyStruct(f.Type) {
 		return nil, uerr.New(uerr.KindUnsupported, "sink_parquet",
 			"cannot write column %q of type %s to Parquet: a Struct of no fields would be a group of no columns, "+
@@ -385,11 +388,11 @@ func nestedNode(f dtype.Field) (schema.Node, error) {
 			Hint("a List of a primitive type and a Struct of primitive fields are written; " +
 				"deeper nesting is not")
 	}
-	inner := func(fd dtype.Field) (schema.Node, error) {
+	inner := func(fd dtype.Field, seg string) (schema.Node, error) {
 		if fd.Type.IsNested() {
 			return nil, refuse()
 		}
-		n, err := toNode(fd)
+		n, err := toNode(fd, slices.Concat(path, []string{seg}), ids)
 		if err != nil {
 			return nil, uerr.New(uerr.KindUnsupported, "sink_parquet",
 				"cannot write column %q of type %s to Parquet", f.Name, f.Type).
@@ -400,7 +403,7 @@ func nestedNode(f dtype.Field) (schema.Node, error) {
 	// An Array is written as a List is, as Polars writes one, its size in the
 	// footer's Arrow schema (step 341).
 	if f.Type.IsListLike() {
-		el, err := inner(dtype.Field{Name: "element", Type: f.Type.Inner(), Nullable: true})
+		el, err := inner(dtype.Field{Name: "element", Type: f.Type.Inner(), Nullable: true}, elementSegment)
 		if err != nil {
 			return nil, err
 		}
@@ -409,17 +412,17 @@ func nestedNode(f dtype.Field) (schema.Node, error) {
 			return nil, uerr.Wrap(err, uerr.KindInternal, "sink_parquet", "building %q", f.Name)
 		}
 		return schema.NewGroupNodeLogical(f.Name, parquet.Repetitions.Optional,
-			schema.FieldList{list}, schema.ListLogicalType{}, -1)
+			schema.FieldList{list}, schema.ListLogicalType{}, ids.of(path))
 	}
 	fields := make(schema.FieldList, 0, len(f.Type.Fields()))
 	for _, fd := range f.Type.Fields() {
-		n, err := inner(fd)
+		n, err := inner(fd, fd.Name)
 		if err != nil {
 			return nil, err
 		}
 		fields = append(fields, n)
 	}
-	return schema.NewGroupNode(f.Name, parquet.Repetitions.Optional, fields, -1)
+	return schema.NewGroupNode(f.Name, parquet.Repetitions.Optional, fields, ids.of(path))
 }
 
 // holdsEmptyStruct reports whether dt is a Struct of no fields or holds one, in a
