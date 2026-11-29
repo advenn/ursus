@@ -1,7 +1,7 @@
 # Step 551 — v0.8.2 prepared, not tagged
 
 **Docs and the API list.** The CHANGELOG's "Unreleased — toward v0.8.2" is now
-"v0.8.2 — 2026-11-28": step 545, a far Datetime's text, and step 550, the module zip.
+"v0.8.2 — 2026-11-29": step 545, a far Datetime's text, and step 550, the module zip.
 
 - **The first 0.8 release `go get` can fetch.** v0.8.0's and v0.8.1's zips are
   invalid (step 550), so the section says so, and that a user moving from v0.7.x reads

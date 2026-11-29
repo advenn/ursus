@@ -17,7 +17,7 @@ Step numbers below point at those records.
 
 ---
 
-## v0.8.2 — 2026-11-28
+## v0.8.2 — 2026-11-29
 
 Everything since `v0.8.1` (2026-11-24): step 545, a far Datetime's text, and step
 550, the module zip, released by step 551. **v0.8.2 is the first 0.8 release `go get`
