@@ -30,8 +30,9 @@ job's stacks (goroutine 1 in `regexp.(*bitState).reset`); nothing was run locall
   - the race job passes `-alloc 4096`, so its runaway bound is 16 GiB of cumulative
     allocation;
   - `workflow_dispatch` takes `seed` and `cases`, so a finding runs again on CI by
-    its seed. This finding was checked that way, the race job with seed
-    46144006980507600 and cases 1.
+    its seed. This finding ran that way on this branch (run 46264302755): one case,
+    12 runs, no finding. That is no proof, since the case had also passed three runs
+    before the fix, near the bound; the cause above is.
 
 ## Left
 
