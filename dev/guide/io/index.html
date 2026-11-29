@@ -1900,7 +1900,11 @@ Brotli's 0 to 11 or Zstandard's 1 to 22. Each column can take its own options:
 each without a dictionary) and <code>WithColumnDictionary(name, on)</code>. An option the frame
 or its codec cannot take is refused before the query runs.
 <code>WithParquetMetadata(map[string]string{...})</code> writes key-value metadata in the
-footer, and <code>ParquetMetadata(ctx, path)</code> reads a file's back.</p>
+footer, and <code>ParquetMetadata(ctx, path)</code> reads a file's back.
+<code>WithParquetFieldIDs(ursus.ParquetFieldID{Path: []string{"a"}, ID: 1}, ...)</code> writes
+field IDs, the names Apache Iceberg gives columns, on a column, a Struct's field
+(<code>{"s", "x"}</code>) or a List's element (<code>{"l", "element"}</code>), and <code>ParquetFieldIDs(ctx,
+path)</code> reads a file's.</p>
 <p><em>New in 0.6.7:</em> <code>ScanParquet(dir)</code> reads every file below a directory as one frame,
 as Polars' <code>scan_parquet</code> does, and reads a hive dataset's partitions: each directory
 named <code>key=value</code> gives the rows of the files beneath it a column <code>key</code>, after the

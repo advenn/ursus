@@ -4096,7 +4096,7 @@ rule and are the last.</p>
 Step numbers below point at those records.</p>
 <hr />
 <h2 id="unreleased-toward-v090">Unreleased — toward v0.9.0<a class="headerlink" href="#unreleased-toward-v090" title="Permanent link">&para;</a></h2>
-<p>On master after v0.8.2: step 554 so far, the first of v0.9's Parquet half
+<p>On master after v0.8.2: steps 554 and 555 so far, the first of v0.9's Parquet half
 (<a href="https://github.com/advenn/ursus/blob/master/context_files/v0.9-scope.md"><code>v0.9-scope.md</code></a>).</p>
 <h3 id="added">Added<a class="headerlink" href="#added" title="Permanent link">&para;</a></h3>
 <ul>
@@ -4111,10 +4111,21 @@ Step numbers below point at those records.</p>
   apply to its Struct fields and List elements. A level its codec does not take, an
   encoding a column's type cannot hold, a column the frame does not have, or an
   encoding and a dictionary both asked for, is refused before the query runs.</li>
-<li><strong>Parquet key-value metadata, written and read</strong> (554): <code>WithParquetMetadata(kv)</code>
+<li>
+<p><strong>Parquet key-value metadata, written and read</strong> (554): <code>WithParquetMetadata(kv)</code>
   writes kv in the footer, its keys in order, as Polars' <code>metadata</code>.
   <code>ParquetMetadata(ctx, path)</code> reads a file's, its footer walked as a scan walks it.
-  The key <code>ARROW:schema</code> is the writer's own and is refused.</li>
+  The key <code>ARROW:schema</code> is the writer's own and is refused.</p>
+</li>
+<li>
+<p><strong>Parquet field IDs, written and read</strong> (555): <code>WithParquetFieldIDs(ids...)</code>
+  writes each <code>ParquetFieldID{Path, ID}</code> on the column or nested field its path
+  names: a column's name, then a Struct field's or <code>"element"</code> for a List's element.
+  <code>ParquetFieldIDs(ctx, path)</code> reads a file's, in both list layouts. Apache Iceberg
+  names columns by these IDs. A frame does not carry them: to keep a file's, read
+  them and write them back. A negative ID, an ID or a path given twice, or a path the
+  frame does not have, is refused before the query runs.</p>
+</li>
 </ul>
 <p>With no option, the writer writes the same file as v0.8.2.</p>
 <hr />
