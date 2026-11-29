@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -375,6 +376,91 @@ func WithRowGroupRows(n int) ParquetWriteOption {
 // without them cannot be pruned, which gives up the main reason to use Parquet.
 func WithStatistics(b bool) ParquetWriteOption {
 	return func(o *parquet.WriteOptions) { o.Stats = b }
+}
+
+// WithCompressionLevel sets the level of the codec every column is written with, as
+// Polars' compression_level: gzip's 0 to 9, Brotli's 0 to 11 and Zstandard's 1 to
+// 22. A level outside its codec's, or any level for a codec that has none
+// (uncompressed, Snappy, LZ4_RAW), is refused before the query runs. Default: the
+// codec's own level. New in 0.9.0.
+func WithCompressionLevel(level int) ParquetWriteOption {
+	return func(o *parquet.WriteOptions) { o.Level = &level }
+}
+
+// ParquetEncoding is an encoding a Parquet column's values are written in without a
+// dictionary (WithColumnEncoding). New in 0.9.0.
+type ParquetEncoding = parquet.Encoding
+
+// The encodings WithColumnEncoding takes, and the values each can hold. A column of
+// a type its encoding cannot hold is refused before the query runs.
+const (
+	ParquetPlain                = parquet.EncodingPlain                // every type
+	ParquetDeltaBinaryPacked    = parquet.EncodingDeltaBinaryPacked    // integers, dates, times and durations
+	ParquetDeltaLengthByteArray = parquet.EncodingDeltaLengthByteArray // strings and binary
+	ParquetDeltaByteArray       = parquet.EncodingDeltaByteArray       // strings and binary
+	ParquetByteStreamSplit      = parquet.EncodingByteStreamSplit      // floats, integers, temporal values, fixed-size binary
+)
+
+// WithColumnCompression writes column name with codec c, every other column with the
+// file's (WithCompression). A Struct's fields and a List's elements are name's too.
+// A column the frame does not have is refused before the query runs. New in 0.9.0.
+func WithColumnCompression(name string, c compress.Compression) ParquetWriteOption {
+	return columnOption(name, func(co *parquet.ColumnOptions) { co.Compression = &c })
+}
+
+// WithColumnCompressionLevel sets column name's compression level, within its codec's
+// levels as WithCompressionLevel has them. New in 0.9.0.
+func WithColumnCompressionLevel(name string, level int) ParquetWriteOption {
+	return columnOption(name, func(co *parquet.ColumnOptions) { co.Level = &level })
+}
+
+// WithColumnEncoding writes column name's values in encoding e, without a
+// dictionary, as pyarrow's column_encoding; asking for its dictionary too
+// (WithColumnDictionary) is refused. By default a column is dictionary-encoded
+// where its dictionary stays small, and PLAIN after it. New in 0.9.0.
+func WithColumnEncoding(name string, e ParquetEncoding) ParquetWriteOption {
+	return columnOption(name, func(co *parquet.ColumnOptions) { co.Encoding = e })
+}
+
+// WithColumnDictionary says whether column name is dictionary-encoded. Default true,
+// for every column but a Boolean, which never is. New in 0.9.0.
+func WithColumnDictionary(name string, on bool) ParquetWriteOption {
+	return columnOption(name, func(co *parquet.ColumnOptions) { co.Dictionary = &on })
+}
+
+// columnOption is the option setting column name's options as set says.
+func columnOption(name string, set func(*parquet.ColumnOptions)) ParquetWriteOption {
+	return func(o *parquet.WriteOptions) {
+		if o.Columns == nil {
+			o.Columns = map[string]parquet.ColumnOptions{}
+		}
+		co := o.Columns[name]
+		set(&co)
+		o.Columns[name] = co
+	}
+}
+
+// WithParquetMetadata writes kv in the file's footer as its key-value metadata, its
+// keys in order, as Polars' metadata. Each call adds its keys, a later value of a key
+// replacing an earlier. The key "ARROW:schema" is refused: it is the Arrow schema's,
+// which the writer writes itself where a column needs it. ParquetMetadata reads the
+// metadata back. New in 0.9.0.
+func WithParquetMetadata(kv map[string]string) ParquetWriteOption {
+	return func(o *parquet.WriteOptions) {
+		if o.Metadata == nil {
+			o.Metadata = map[string]string{}
+		}
+		maps.Copy(o.Metadata, kv)
+	}
+}
+
+// ParquetMetadata is a Parquet file's key-value metadata, read from its footer; no
+// row group is read. The footer is walked as a scan walks it, so a corrupt one is an
+// ErrIO. A key the footer holds more than once answers its last value, and a key of
+// no value "". A file pyarrow or Polars wrote holds its Arrow schema under
+// "ARROW:schema" among the rest. New in 0.9.0.
+func ParquetMetadata(ctx context.Context, path string) (map[string]string, error) {
+	return parquet.New([]parquet.Opener{fileOpener(path)}, path, parquet.DefaultOptions()).Metadata(ctx)
 }
 
 // SinkParquet runs the query and writes the result to path, streaming.

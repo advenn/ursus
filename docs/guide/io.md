@@ -128,6 +128,16 @@ a match.
 - `WriteParquet(ctx, w)` and `SinkParquet(ctx, path)` write, with `WithCompression`,
   Snappy by default, `WithRowGroupRows` and `WithStatistics`.
 
+*New in 0.9.0:* `WithCompressionLevel(n)` sets the codec's level, gzip's 0 to 9,
+Brotli's 0 to 11 or Zstandard's 1 to 22. Each column can take its own options:
+`WithColumnCompression(name, codec)`, `WithColumnCompressionLevel(name, n)`,
+`WithColumnEncoding(name, enc)` (`ParquetPlain`, `ParquetDeltaBinaryPacked`,
+`ParquetDeltaLengthByteArray`, `ParquetDeltaByteArray`, `ParquetByteStreamSplit`,
+each without a dictionary) and `WithColumnDictionary(name, on)`. An option the frame
+or its codec cannot take is refused before the query runs.
+`WithParquetMetadata(map[string]string{...})` writes key-value metadata in the
+footer, and `ParquetMetadata(ctx, path)` reads a file's back.
+
 *New in 0.6.7:* `ScanParquet(dir)` reads every file below a directory as one frame,
 as Polars' `scan_parquet` does, and reads a hive dataset's partitions: each directory
 named `key=value` gives the rows of the files beneath it a column `key`, after the

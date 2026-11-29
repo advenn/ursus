@@ -7,7 +7,6 @@ import (
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/file"
-	"github.com/apache/arrow-go/v18/parquet/metadata"
 	"github.com/apache/arrow-go/v18/parquet/schema"
 
 	"github.com/advenn/ursus/dtype"
@@ -30,6 +29,16 @@ type WriteOptions struct {
 	// Stats writes column statistics. On by default — without them a reader cannot
 	// prune anything, which throws away the main reason to use Parquet.
 	Stats bool
+
+	// Level is every column's compression level, or nil for the codec's own
+	// (step 554).
+	Level *int
+
+	// Columns are options for a top-level column's leaves, by its name (step 554).
+	Columns map[string]ColumnOptions
+
+	// Metadata is key-value metadata written in the footer (step 554).
+	Metadata map[string]string
 }
 
 // DefaultWriteOptions returns Snappy, 128k-row groups, statistics on.
@@ -70,16 +79,6 @@ type Writer struct {
 func NewWriter(w io.Writer, s *dtype.Schema, o WriteOptions) (*Writer, error) {
 	o = o.normalise()
 
-	// arrow-go declares LZ4 (the deprecated Hadoop framing) and LZO and implements
-	// neither, and a codec is first used as the first row group starts, after the
-	// whole query has run. Asked here, it is a refusal before any work.
-	if _, err := compress.GetCodec(o.Compression); err != nil {
-		return nil, uerr.Wrap(err, uerr.KindUnsupported, "sink_parquet",
-			"cannot write %s compression", o.Compression).
-			Hint("for LZ4, use compress.Codecs.Lz4Raw, the framing the Parquet spec now names; " +
-				"Snappy, Gzip, Brotli and Zstd are supported too")
-	}
-
 	nodes := make(schema.FieldList, s.Len())
 	for i, f := range s.All() {
 		n, err := toNode(f)
@@ -93,25 +92,33 @@ func NewWriter(w io.Writer, s *dtype.Schema, o WriteOptions) (*Writer, error) {
 		return nil, uerr.Wrap(err, uerr.KindInternal, "sink_parquet", "building the schema")
 	}
 
-	props := parquet.NewWriterProperties(
-		parquet.WithCompression(o.Compression),
-		parquet.WithStats(o.Stats),
-	)
+	// Every option is checked here, against the schema, before any work: a codec
+	// arrow-go declares and cannot write (LZ4's Hadoop framing, LZO) is first used as
+	// the first row group starts, after the whole query has run.
+	wprops, err := o.props(root)
+	if err != nil {
+		return nil, err
+	}
+	props := parquet.NewWriterProperties(wprops...)
 	// writeOnly, not w: arrow-go's file.Writer.Close type-asserts its destination to
 	// io.Closer and closes it. That would close a caller's os.Stdout, and it makes
 	// an outer `defer f.Close()` fail with "file already closed" — which is how this
 	// was found. Hiding every method but Write keeps the close where it belongs.
 	opts := []file.WriteOption{file.WithWriterProps(props)}
+	var arrow *string
 	if hasArray(s) {
 		// An Array's size, in the footer, as Arrow's writers keep it (arrowschema.go).
 		v, err := arrowSchemaValue(s)
 		if err != nil {
 			return nil, err
 		}
-		meta := make(metadata.KeyValueMetadata, 0, 1)
-		if err := meta.Append(arrowSchemaKey, v); err != nil {
-			return nil, uerr.Wrap(err, uerr.KindInternal, "sink_parquet", "writing the Arrow schema")
-		}
+		arrow = &v
+	}
+	meta, err := o.keyValues(arrow)
+	if err != nil {
+		return nil, err
+	}
+	if meta != nil {
 		opts = append(opts, file.WithWriteMetadata(meta))
 	}
 	pw, err := file.NewParquetWriterWithError(writeOnly{w}, root, opts...)
