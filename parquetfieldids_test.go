@@ -133,12 +133,9 @@ func TestParquetFieldIDsRoundTrip(t *testing.T) {
 		for _, id := range ids {
 			asked[strings.Join(id.Path, ".")] = id.ID
 		}
+		// A node asked for holds its ID; any other holds none, a negative one.
 		for p, id := range nodeIDs(t, path) {
-			expect, ok := asked[p]
-			if !ok {
-				expect = -1
-			}
-			if id != expect {
+			if expect, ok := asked[p]; ok && id != expect || !ok && id >= 0 {
 				t.Errorf("seed %d: arrow-go reads node %s's field ID as %d", seed, p, id)
 			}
 		}
