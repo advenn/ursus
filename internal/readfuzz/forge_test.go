@@ -145,6 +145,10 @@ type pqForged struct {
 	// children are num_children claims by a schema element's place in the footer's
 	// list, the root 0, in place of what the elements hold, a leaf's none (step 533).
 	children map[int]int32
+
+	// noChunk is a row group that lists no column chunk, though the schema has a
+	// column; its pages are in the file, and no chunk names them (step 521).
+	noChunk bool
 }
 
 func (f pqForged) bytes() []byte {
@@ -283,6 +287,27 @@ func (f pqForged) bytes() []byte {
 	w.i64(3, f.rows)
 	w.list(4, thriftStruct, max(f.groups, 1))
 	w.begin() // the row group
+	if f.noChunk {
+		w.list(1, thriftStruct, 0)
+	} else {
+		f.chunkMeta(&w, start, chunk, unc, dataAt, dictAt, encodings, path)
+	}
+	w.i64(2, chunk) // total_byte_size
+	w.i64(3, f.rows)
+	w.end() // the row group
+	w.end() // the file's metadata
+
+	b = append(b, w.b...)
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(w.b)))
+	return append(b, "PAR1"...)
+}
+
+// chunkMeta writes a row group's list of one column chunk, at start, of chunk bytes
+// and unc uncompressed, its first data page at dataAt and its dictionary at dictAt,
+// or none where that is negative.
+func (f pqForged) chunkMeta(w *thriftCompact, start, chunk, unc, dataAt, dictAt int64, encodings []int32,
+	path []string) {
+
 	w.list(1, thriftStruct, 1)
 	w.begin() // its column chunk
 	w.i64(2, start)
@@ -309,16 +334,8 @@ func (f pqForged) bytes() []byte {
 	if dictAt >= 0 {
 		w.i64(11, dictAt)
 	}
-	w.end()         // the metadata
-	w.end()         // the column chunk
-	w.i64(2, chunk) // total_byte_size
-	w.i64(3, f.rows)
-	w.end() // the row group
-	w.end() // the file's metadata
-
-	b = append(b, w.b...)
-	b = binary.LittleEndian.AppendUint32(b, uint32(len(w.b)))
-	return append(b, "PAR1"...)
+	w.end() // the metadata
+	w.end() // the column chunk
 }
 
 // pqInt64Page is a PLAIN data page of vals.

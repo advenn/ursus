@@ -57,10 +57,11 @@ func offsetIn(b, sub []byte) int { return cap(b) - cap(sub) }
 // TestForgedMetadataIsRefused: metadata forged in a stream and a file of
 // forgeRecord's is refused by the walk, KindIO, before arrow-go reads it: a count
 // past what its bytes hold, of fields, children and key-values; a field its own
-// child; a variadic count past the buffers, in a record batch and a dictionary batch,
-// and fewer counts than view columns; a buffer outside the body; a codec and a type
-// Arrow does not have; a stream's messages out of order; and a file's dictionary
-// block holding a record batch.
+// child; field nodes past what their bytes hold, in a record batch and a dictionary
+// batch (step 553); a variadic count past the buffers, in a record batch and a
+// dictionary batch, and fewer counts than view columns; a buffer outside the body; a
+// codec and a type Arrow does not have; a stream's messages out of order; and a
+// file's dictionary block holding a record batch.
 func TestForgedMetadataIsRefused(t *testing.T) {
 	const huge = 0x7fffffff
 	cases := []struct {
@@ -97,6 +98,16 @@ func TestForgedMetadataIsRefused(t *testing.T) {
 			a, _, fld := f.schema()
 			p, _, _ := a.w.slot(fld, 2, 1, "a type tag")
 			a.w.b[p] = 99
+		}},
+		{"a record batch's nodes", true, true, func(f *forged) {
+			a, rb := f.batch(false)
+			count, _ := a.vector(rb, 1)
+			put32(a.w.b, count, huge)
+		}},
+		{"a dictionary batch's nodes", true, true, func(f *forged) {
+			a, rb := f.batch(true)
+			count, _ := a.vector(rb, 1)
+			put32(a.w.b, count, huge)
 		}},
 		{"a record batch's variadic count", true, true, func(f *forged) {
 			a, rb := f.batch(false)
