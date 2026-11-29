@@ -9,7 +9,9 @@
 //     /gc/heap/allocs:bytes over the call, every goroutine's, not the live heap,
 //     which the type-intern table grows during a run whatever the input; the
 //     watchdog ends the process at four times the bound, before the machine's
-//     memory does, since a process the kernel kills records no failing input;
+//     memory does, since a process the kernel kills records no failing input.
+//     Under the race detector only the watchdog's bound holds: its sync.Pool drops
+//     a quarter of what it is given, so the count is not the call's alone;
 //   - leaves goroutines behind: their count back at its baseline within a second;
 //   - answers ErrInternal, ursus's own "this is a bug in ursus";
 //   - panics in ursus's own code, whatever Kind the error it became has: a panic
@@ -137,7 +139,9 @@ func Run(t TB, lim Limits, fn func() error) {
 	if err != nil {
 		fail = append(fail, judge(err, logf)...)
 	}
-	if allocated > lim.Alloc {
+	// Not under the race detector, whose sync.Pool makes pooled buffers again: the
+	// count is the detector's as much as the call's (race.go).
+	if allocated > lim.Alloc && !raceDetector {
 		msg := fmt.Sprintf("allocated %d bytes (%.1f MiB) in one call, over the bound of %d (%.1f MiB)",
 			allocated, mib(allocated), lim.Alloc, mib(lim.Alloc))
 		if s := wd.overStacks(); s != nil {
