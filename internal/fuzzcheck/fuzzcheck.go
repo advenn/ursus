@@ -23,7 +23,9 @@
 //
 // Run never runs the call on another goroutine: a target's own t.Fatal stays legal
 // inside it. Its counts of allocation and goroutines are the process's, so a target
-// never runs beside a t.Parallel test.
+// never runs beside a t.Parallel test, and a goroutine of the caller's that ends
+// during a call can hide one the call leaks. The watchdog is one goroutine for the
+// life of the process, so it never is that goroutine (step 557).
 //
 // The package imports internal/uerr alone of ursus, at level 1, so the internal tests
 // of any package above uerr can use it, dtype's and i128's among them; internal/data's
@@ -115,6 +117,8 @@ func Run(t TB, lim Limits, fn func() error) {
 	}
 	refusedBefore := lim.Mem.refusals()
 
+	// Before the count, so the watchdog is in it from the first call on.
+	startWatcher()
 	base := runtime.NumGoroutine()
 	before := heapAllocs()
 	wd := watch(t.Name(), lim, before)
@@ -363,7 +367,7 @@ func heapAllocs() int64 {
 // the testing package, the fuzzing engine or os/signal runs or started is theirs:
 // the engine's workers run the fuzz target, and its signal watcher may start during
 // a call, which the bare count read as a leak (#96's FuzzArith, recorded in
-// testdata/fuzzarith-stacks.txt).
+// testdata/fuzzarith-stacks.txt). The watcher is fuzzcheck's own (step 557).
 func leaks(stacks []byte) int {
 	n := 0
 	for i, g := range strings.Split(string(stacks), "\n\n") {
@@ -378,7 +382,7 @@ func leaks(stacks []byte) int {
 			fn := strings.TrimPrefix(line, "created by ")
 			switch {
 			case strings.HasPrefix(fn, "testing.") || strings.HasPrefix(fn, "internal/fuzz.") ||
-				strings.HasPrefix(fn, "os/signal."):
+				strings.HasPrefix(fn, "os/signal.") || strings.HasPrefix(fn, watcherStart):
 				harness = true
 			case strings.HasPrefix(fn, "github.com/advenn/ursus/"):
 				ursus = true
@@ -412,14 +416,51 @@ func firstLine(err error) string {
 // pollEvery is how often the watchdog reads the allocation counter.
 const pollEvery = 10 * time.Millisecond
 
-// watchdog watches one call from its own goroutine.
+// watchdog watches one call, on the watcher's goroutine.
 type watchdog struct {
+	name   string
+	lim    Limits
+	before int64
+	// shared says the call is the watcher's; one inside another's, or beside it, has
+	// a goroutine of its own, as every call had before.
+	shared bool
+
 	done chan struct{}
 	gone chan struct{}
 	once sync.Once
 
 	mu   sync.Mutex
 	over []byte // every goroutine's stack when the call first passed Limits.Alloc
+}
+
+// watcher is the one goroutine that watches every call, one at a time, for the life
+// of the process (step 557). A goroutine of each call's own, as the watchdog was, said
+// it was done a moment before it ended: the next call could count it at its start and
+// see it end during the call, and a goroutine that call leaked then left the count
+// where it began, and was missed. Under the race detector, which slows a goroutine's
+// end, TestALeakedGoroutineFails failed so on pull requests #108 and #111.
+var watcher struct {
+	once sync.Once
+	jobs chan *watchdog
+
+	mu   sync.Mutex
+	busy bool // a call is the watcher's
+}
+
+// watcherStart is the function the watcher's goroutine was created by, which leaks
+// takes for fuzzcheck's own.
+const watcherStart = self + "/internal/fuzzcheck.startWatcher"
+
+// startWatcher starts the watcher's goroutine, once.
+func startWatcher() {
+	watcher.once.Do(func() {
+		watcher.jobs = make(chan *watchdog)
+		go func() {
+			for w := range watcher.jobs {
+				w.run()
+			}
+		}()
+	})
 }
 
 // die ends the process for a call that cannot be stopped from outside: it prints
@@ -432,46 +473,70 @@ func die(msg string) {
 	panic(msg)
 }
 
+// watch hands the watcher a call to watch. A call while it watches another, one
+// inside a call or beside it, is watched from a goroutine of its own, so neither
+// waits for the other.
 func watch(name string, lim Limits, before int64) *watchdog {
-	w := &watchdog{done: make(chan struct{}), gone: make(chan struct{})}
-	go func() {
-		defer close(w.gone)
-		wall := time.NewTimer(lim.Wall)
-		defer wall.Stop()
-		tick := time.NewTicker(pollEvery)
-		defer tick.Stop()
-		for {
-			select {
-			case <-w.done:
-				return
-			case <-wall.C:
-				die(fmt.Sprintf("fuzzcheck: %s: hang: no answer after %v", name, lim.Wall))
-				return
-			case <-tick.C:
-				n := heapAllocs() - before
-				if n <= lim.Alloc {
-					continue
-				}
-				w.mu.Lock()
-				first := w.over == nil
-				if first {
-					w.over = allStacks()
-				}
-				w.mu.Unlock()
-				if n > runawayFactor*lim.Alloc {
-					die(fmt.Sprintf("fuzzcheck: %s: runaway allocation: %d bytes (%.1f MiB) and "+
-						"counting, %d times the bound of %d", name, n, mib(n), runawayFactor, lim.Alloc))
-					return
-				}
-			}
-		}
-	}()
+	startWatcher()
+	w := &watchdog{name: name, lim: lim, before: before, done: make(chan struct{}), gone: make(chan struct{})}
+	watcher.mu.Lock()
+	w.shared = !watcher.busy
+	watcher.busy = true
+	watcher.mu.Unlock()
+	if w.shared {
+		watcher.jobs <- w
+	} else {
+		go w.run()
+	}
 	return w
 }
 
-// stop ends the watchdog and waits for its goroutine to return.
+// run watches the call until stop: its wall time and its allocation.
+func (w *watchdog) run() {
+	defer close(w.gone)
+	wall := time.NewTimer(w.lim.Wall)
+	defer wall.Stop()
+	tick := time.NewTicker(pollEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-w.done:
+			return
+		case <-wall.C:
+			die(fmt.Sprintf("fuzzcheck: %s: hang: no answer after %v", w.name, w.lim.Wall))
+			return
+		case <-tick.C:
+			n := heapAllocs() - w.before
+			if n <= w.lim.Alloc {
+				continue
+			}
+			w.mu.Lock()
+			first := w.over == nil
+			if first {
+				w.over = allStacks()
+			}
+			w.mu.Unlock()
+			if n > runawayFactor*w.lim.Alloc {
+				die(fmt.Sprintf("fuzzcheck: %s: runaway allocation: %d bytes (%.1f MiB) and "+
+					"counting, %d times the bound of %d", w.name, n, mib(n), runawayFactor, w.lim.Alloc))
+				return
+			}
+		}
+	}
+}
+
+// stop ends the watch and waits for the watcher to leave it. The watcher is free once
+// stop returns: the next call is its, though it may still be on its way back.
 func (w *watchdog) stop() {
-	w.once.Do(func() { close(w.done) })
+	w.once.Do(func() {
+		close(w.done)
+		<-w.gone
+		if w.shared {
+			watcher.mu.Lock()
+			watcher.busy = false
+			watcher.mu.Unlock()
+		}
+	})
 	<-w.gone
 }
 
