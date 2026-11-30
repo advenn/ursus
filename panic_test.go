@@ -749,8 +749,10 @@ var goroutineSites = map[string]string{
 	"jsonwrite.go writeJSONCfg 2":                 "TestJSONEncoderPanicIsAnError",
 	// The fuzzing harness's watchdog (step 508), not the engine's, panics on purpose: a
 	// call that hangs or allocates without end cannot be stopped from outside, so it
-	// ends the fuzz process, and the fuzzer records the input.
-	"internal/fuzzcheck/fuzzcheck.go watch 1": "TestAHangEndsTheProcess",
+	// ends the fuzz process, and the fuzzer records the input. It is one goroutine for
+	// the process since step 557, and a call inside or beside another's has its own.
+	"internal/fuzzcheck/fuzzcheck.go startWatcher 1": "TestAHangEndsTheProcess",
+	"internal/fuzzcheck/fuzzcheck.go watch 1":        "TestAHangEndsTheProcess",
 }
 
 func TestEveryGoroutineIsCovered(t *testing.T) {

@@ -33,6 +33,10 @@ takes the testing package's and the fuzzing engine's.
 own, as every call was before. That is a call inside a call, or beside it, which no
 caller makes today. It means no call waits for another's watch.
 
+`goroutineSites` (`panic_test.go`), the list of every `go` statement and the test that
+covers it, names the watcher's and the fallback's, both covered by
+`TestAHangEndsTheProcess` as the one watchdog was.
+
 The package doc now says the limit plainly: the count is the process's, so a
 goroutine of the caller's that ends during a call can still hide one the call leaks.
 
