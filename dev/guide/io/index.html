@@ -1888,7 +1888,9 @@ a match.</p>
 <ul>
 <li><code>ScanParquetGlob(pattern)</code>, <code>ScanParquetFiles(paths)</code> and <code>ScanParquetBytes(b, name)</code>
   read several files, or bytes in memory;</li>
-<li>List and Struct columns are read and written, in the encoding PyArrow and Polars use;</li>
+<li>List, Array and Struct columns are read and written, nested at any depth, in the
+  encoding PyArrow and Polars use; lists in the two-level layouts of old files are
+  read too;</li>
 <li><code>WriteParquet(ctx, w)</code> and <code>SinkParquet(ctx, path)</code> write, with <code>WithCompression</code>,
   Snappy by default, <code>WithRowGroupRows</code> and <code>WithStatistics</code>.</li>
 </ul>
@@ -1904,7 +1906,9 @@ footer, and <code>ParquetMetadata(ctx, path)</code> reads a file's back.
 <code>WithParquetFieldIDs(ursus.ParquetFieldID{Path: []string{"a"}, ID: 1}, ...)</code> writes
 field IDs, the names Apache Iceberg gives columns, on a column, a Struct's field
 (<code>{"s", "x"}</code>) or a List's element (<code>{"l", "element"}</code>), and <code>ParquetFieldIDs(ctx,
-path)</code> reads a file's.</p>
+path)</code> reads a file's. Nested columns are read and written at any depth: a list of
+lists, a list of structs, a struct of lists or of structs, and an Array inside any of
+them. Before 0.9.0, only a List of a primitive and a Struct of primitive fields were.</p>
 <p><em>New in 0.6.7:</em> <code>ScanParquet(dir)</code> reads every file below a directory as one frame,
 as Polars' <code>scan_parquet</code> does, and reads a hive dataset's partitions: each directory
 named <code>key=value</code> gives the rows of the files beneath it a column <code>key</code>, after the
