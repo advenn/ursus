@@ -496,6 +496,11 @@ func newListElems(cr file.ColumnChunkReader, desc *schema.Column,
 		}
 
 	case *file.FixedLenByteArrayColumnChunkReader:
+		// Bytes of one length, UUID's among them, as a flat column's are read
+		// (step 556).
+		if elem.ID() == dtype.TypeBinary {
+			return &byteArrayElems{cr: &flbaAsBytes{FixedLenByteArrayColumnChunkReader: t}, valid: fixed()}, nil
+		}
 		// DECIMAL, and Int128 written as DECIMAL(38, 0): big-endian two's complement.
 		// A value has at most sixteen bytes in a FLBA(16), so decimalFromBytes cannot
 		// fail here; a wider one would have been refused when the schema was mapped.
@@ -521,9 +526,15 @@ func newListElems(cr file.ColumnChunkReader, desc *schema.Column,
 		if elem.ID() == dtype.TypeFloat64 {
 			return &fixedElems[float64, float64]{cr: t, conv: identity[float64], valid: fixed()}, nil
 		}
+
+	case *file.Int96ColumnChunkReader:
+		// The deprecated INT96 timestamp, as a flat column's is read (step 556).
+		if elem.ID() == dtype.TypeDatetime {
+			return &fixedElems[parquet.Int96, int64]{cr: t, conv: int96Nanos, valid: fixed()}, nil
+		}
 	}
 	return nil, uerr.New(uerr.KindUnsupported, "scan_parquet",
 		"column %q is a list of %s, which cannot be read yet", desc.Name(), elem).
 		Hint("lists of the integer, float, Bool, Decimal, temporal, String and Binary " +
-			"types are read; nested elements are not")
+			"types are read, nested at any depth")
 }

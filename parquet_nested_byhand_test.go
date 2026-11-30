@@ -6,7 +6,8 @@ package ursus_test
 // and could write neither back. Every element type's round trip is swept in
 // parquet_nested_test.go; here a NaN element is written and read back, the I17
 // cases read lists a pyarrow file holds, whose element types the reader refused,
-// and deeper nesting is refused.
+// and deeper nesting, refused until step 556, is written and read back; the
+// parquetnested oracle group holds it at every depth.
 
 import (
 	"bytes"
@@ -83,13 +84,6 @@ func TestNestedParquetByHand(t *testing.T) {
 			return framesDiffer(t, got, w)
 		}
 	}
-	refused := func(lf *ursus.LazyFrame, words ...string) func(*testing.T) string {
-		return func(t *testing.T) string {
-			var b bytes.Buffer
-			err := lf.WriteParquet(t.Context(), &b)
-			return refusal(nil, err, ursus.ErrUnsupported, words...)
-		}
-	}
 	i128s := func(vals ...string) []i128.Int128 {
 		out := make([]i128.Int128, len(vals))
 		for i, s := range vals {
@@ -123,13 +117,13 @@ func TestNestedParquetByHand(t *testing.T) {
 			data.NewFixed("element", dtype.Time(dtype.Milli), []int64{ms(1, 2, 3, 4), 0, ms(23, 59, 59, 0)},
 				validity(true, false, true))))},
 
-		// --- deeper nesting stays refused, by name ---
-		{"control: List(List(Int64)) is refused", refused(ursus.Frame(data.NewList("l", []int32{0, 1},
+		// --- deeper nesting, refused until step 556, round-trips ---
+		{"List(List(Int64)) round-trips", roundTrips(ursus.Frame(data.NewList("l", []int32{0, 1},
 			data.NewList("item", []int32{0, 1}, data.NewFixed("item", dtype.Int64, []int64{1}, bitmap.AllSet(1)),
-				bitmap.AllSet(1)), bitmap.AllSet(1))), "List(List")},
-		{"control: List(Struct) is refused", refused(ursus.Frame(data.NewList("l", []int32{0, 1},
+				bitmap.AllSet(1)), bitmap.AllSet(1))))},
+		{"List(Struct) round-trips", roundTrips(ursus.Frame(data.NewList("l", []int32{0, 1},
 			data.NewStruct("item", []*ursus.Column{data.NewFixed("a", dtype.Int64, []int64{1}, bitmap.AllSet(1))},
-				bitmap.AllSet(1)), bitmap.AllSet(1))), "List(Struct")},
+				bitmap.AllSet(1)), bitmap.AllSet(1))))},
 	}
 
 	for _, tc := range cases {

@@ -409,11 +409,20 @@ func quoteNames(names []string) string {
 	return strings.Join(q, ", ")
 }
 
+// fileLeaves is, by a file's field, the leaf columns it is read from, and its shape
+// where deepCol reads it (step 556), nil where another reader does.
+type fileLeaves struct {
+	leaves [][]int
+	shapes []*shape
+}
+
 // fileLayout is how ONE file stores the reconciled schema: for each of its fields,
-// by reconciled index, the leaf columns to read, whether this file declares it
-// optional, and the refusal if this file cannot supply it.
+// by reconciled index, the leaf columns to read, its shape where deepCol reads it,
+// whether this file declares it optional, and the refusal if this file cannot supply
+// it.
 type fileLayout struct {
 	leaves   [][]int
+	shapes   []*shape
 	optional []bool
 	unread   map[int]error
 
@@ -443,8 +452,8 @@ func (s *Source) layoutFor(full *dtype.Schema, md *metadata.FileMetaData, k int)
 	if err := s.fits(s.files, fs, "the planned schema", s.partName(k)); err != nil {
 		return fileLayout{}, err
 	}
-	lay := fileLayout{leaves: make([][]int, full.Len()), optional: make([]bool, full.Len()),
-		fullStats: knownWriter(md.GetCreatedBy())}
+	lay := fileLayout{leaves: make([][]int, full.Len()), shapes: make([]*shape, full.Len()),
+		optional: make([]bool, full.Len()), fullStats: knownWriter(md.GetCreatedBy())}
 	for i := range full.Len() {
 		if i < len(s.fixed) && s.fixed[i] {
 			continue // the file's values of it are given, not read (step 347)
@@ -472,7 +481,7 @@ func (s *Source) layoutFor(full *dtype.Schema, md *metadata.FileMetaData, k int)
 					"that does not", f.Name, s.partName(k)).
 				Hint("the file changed after the query was planned; plan it again")
 		}
-		lay.leaves[i], lay.optional[i] = leaves[j], g.Nullable
+		lay.leaves[i], lay.shapes[i], lay.optional[i] = leaves.leaves[j], leaves.shapes[j], g.Nullable
 		if e := un[j]; e != nil {
 			if lay.unread == nil {
 				lay.unread = make(map[int]error)
@@ -629,36 +638,32 @@ func checkChunks(md *metadata.FileMetaData) error {
 // it fails in Open with the message it always produced. Nothing is dropped
 // silently; a file with twenty flat columns and one struct is simply no longer
 // unopenable, which it was.
-func fileSchema(md *metadata.FileMetaData) (*dtype.Schema, [][]int, map[int]error, error) {
+func fileSchema(md *metadata.FileMetaData) (*dtype.Schema, fileLeaves, map[int]error, error) {
 	sc := md.Schema
 	root := sc.Root()
 	n := root.NumFields()
 	arrays := arraysOf(md.KeyValueMetadata())
 
 	fields := make([]dtype.Field, n)
-	leaves := make([][]int, n)
+	leaves := fileLeaves{leaves: make([][]int, n), shapes: make([]*shape, n)}
 	var unread map[int]error
 
 	for i := range n {
 		f := root.Field(i)
-		dt, leaf, err := fieldType(sc, f)
-		switch size, ok := arrays[f.Name()]; {
-		case ok && size == categorical && dt.ID() == dtype.TypeString:
-			dt = dtype.Categorical
-		case ok && size > 0 && dt.ID() == dtype.TypeList:
-			dt = dtype.Array(dt.Inner(), size)
-		}
-		leaves[i] = leaf
+		dt, leaf, sh, err := fieldType(sc, f, arrays[f.Name()])
+		leaves.leaves[i], leaves.shapes[i] = leaf, sh
 		if err != nil {
 			if unread == nil {
 				unread = make(map[int]error)
 			}
 			unread[i] = err
 		}
+		// A repeated field is a list, never null (step 556): only an optional one
+		// holds a null.
 		fields[i] = dtype.Field{
 			Name:     f.Name(),
 			Type:     dt,
-			Nullable: f.RepetitionType() != parquet.Repetitions.Required,
+			Nullable: f.RepetitionType() == parquet.Repetitions.Optional,
 		}
 	}
 

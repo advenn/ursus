@@ -19,7 +19,7 @@ Step numbers below point at those records.
 
 ## Unreleased — toward v0.9.0
 
-On master after v0.8.2: steps 554 and 555 so far, the first of v0.9's Parquet half
+On master after v0.8.2: steps 554 to 556 so far, the first of v0.9's Parquet half
 ([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
 
 ### Added
@@ -48,7 +48,29 @@ On master after v0.8.2: steps 554 and 555 so far, the first of v0.9's Parquet ha
   them and write them back. A negative ID, an ID or a path given twice, or a path the
   frame does not have, is refused before the query runs.
 
+- **Nested Parquet columns at any depth, read and written** (556): a list of lists,
+  a list of structs, a struct holding a list or a struct, and an Array inside any of
+  them, as deep as the footer walk allows (1,000 levels). Until now only a List of a
+  primitive and a Struct of primitive fields were, and every other nesting was refused
+  by name. Lists in the two-level layouts of old writers are read as pyarrow reads
+  them. An Array inside a nested column is read from the footer's Arrow schema, as a
+  top-level one is, and written with it. Lists of INT96 timestamps and of
+  fixed-length bytes are read, as flat columns of them are. Files pyarrow 25.0.1 and
+  Polars 2.1.0 wrote are read as they read them (the `parquetnested` oracle group),
+  and on CI pyarrow and Polars read ursus's own files.
+
 With no option, the writer writes the same file as v0.8.2.
+
+### Fixed
+
+- **Legacy lists of one-field groups** (556): a LIST whose repeated group holds one
+  field and is named `array` or ends in `_tuple` reads as a list of structs of that
+  field, as Parquet's LogicalTypes.md and pyarrow read it. It read as a list of the
+  field's values.
+- **Repeated groups outside a LIST** (556) read as a list of structs. Their type was
+  the struct alone, and their rows could not be read.
+- **A repeated field at the top of a schema** (556) is not nullable, because it is
+  never null.
 
 ---
 

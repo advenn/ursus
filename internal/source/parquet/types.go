@@ -43,6 +43,7 @@ package parquet
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/schema"
@@ -255,9 +256,9 @@ func toNode(f dtype.Field, path []string, ids fieldIDs) (schema.Node, error) {
 	name := f.Name
 	id := ids.of(path) // its field ID, or -1 (step 555)
 
-	// The nested shapes the reader reads, and only those: a List of a primitive in
-	// the standard three-level encoding, and a Struct of primitive fields. Each was
-	// refused until step 81, so a file ursus read it could not write back.
+	// A List, an Array and a Struct, nested at any depth (step 556): a List of a
+	// primitive and a Struct of primitive fields since step 81, which were refused
+	// before it, so a file ursus read it could not write back.
 	switch f.Type.ID() {
 	case dtype.TypeList, dtype.TypeArray, dtype.TypeStruct:
 		return nestedNode(f, path, ids)
@@ -366,11 +367,10 @@ func toNode(f dtype.Field, path []string, ids fieldIDs) (schema.Node, error) {
 //	optional group l (LIST) { repeated group list { optional T element } }
 //	optional group s { optional T1 a; optional T2 b; ... }
 //
-// The list encoding is the standard one PyArrow and Polars write, and the one the
-// reader's listElementLeaf recognises. Anything nested deeper — a list of lists, a
-// list of structs, a struct holding either — is refused by name, as the reader
-// refuses to read it: a writer whose output its own reader rejects is worse than one
-// that says so.
+// The list encoding is the standard one PyArrow and Polars write. An element or a
+// field may itself be a List or a Struct, at any depth, since step 556, when the
+// reader came to read every nesting back (deepCol); it was refused by name, as the
+// reader refused to read it.
 //
 // A Struct of no fields, at any depth, is refused first, as Polars refuses it (step
 // 518): it would be a group of no columns, which Parquet has not, and no leaf would
@@ -382,23 +382,16 @@ func nestedNode(f dtype.Field, path []string, ids fieldIDs) (schema.Node, error)
 				"which Parquet has not", f.Name, f.Type).
 			Hint("give the struct a field, or drop the column")
 	}
-	refuse := func() error {
-		return uerr.New(uerr.KindUnsupported, "sink_parquet",
-			"cannot write column %q of type %s to Parquet yet", f.Name, f.Type).
-			Hint("a List of a primitive type and a Struct of primitive fields are written; " +
-				"deeper nesting is not")
-	}
 	inner := func(fd dtype.Field, seg string) (schema.Node, error) {
-		if fd.Type.IsNested() {
-			return nil, refuse()
-		}
 		n, err := toNode(fd, slices.Concat(path, []string{seg}), ids)
-		if err != nil {
+		// A nested element or field has said which of its own it cannot write, by its
+		// path; a primitive one is named here.
+		if err != nil && !fd.Type.IsNested() {
 			return nil, uerr.New(uerr.KindUnsupported, "sink_parquet",
-				"cannot write column %q of type %s to Parquet", f.Name, f.Type).
+				"cannot write column %q of type %s to Parquet", strings.Join(path, "."), f.Type).
 				Hint("its %s %q: %v", map[bool]string{true: "element", false: "field"}[f.Type.IsListLike()], fd.Name, err)
 		}
-		return n, nil
+		return n, err
 	}
 	// An Array is written as a List is, as Polars writes one, its size in the
 	// footer's Arrow schema (step 341).
@@ -491,11 +484,13 @@ func ursusTimeUnit(u schema.TimeUnitType) (dtype.TimeUnit, bool) {
 
 // --- nested schema mapping ------------------------------------------------------
 
-// fieldType maps ONE top-level Parquet field to an ursus type.
+// fieldType maps ONE top-level Parquet field to an ursus type, as the footer's Arrow
+// schema h refines it (withHint).
 //
 // It returns the type it managed to name, the file leaf columns the field is built
-// from when it is readable, and — when it is not — the error explaining why, ready
-// to be returned if a query ever asks for it.
+// from when it is readable, its shape when deepCol reads it, and — when it is not
+// readable — the error explaining why, ready to be returned if a query ever asks for
+// it.
 //
 // The leaves are a SLICE because a struct is the first shape that needs more than
 // one: a flat column and a list each consume exactly one leaf, so until now a
@@ -513,13 +508,12 @@ func ursusTimeUnit(u schema.TimeUnitType) (dtype.TimeUnit, bool) {
 //
 // What it does NOT buy is the ability to read one. That is refused in Open, per
 // column, and the message is the one toDataType has always produced.
-func fieldType(sc *schema.Schema, n schema.Node) (dtype.DataType, []int, error) {
-	dt := nodeType(sc, n)
+func fieldType(sc *schema.Schema, n schema.Node, h arrowHint) (dtype.DataType, []int, *shape, error) {
+	dt := withHint(nodeType(sc, n), h, true)
 
-	// A LIST of fixed-width elements is readable: listCol owns the level machine,
-	// and the leaf it reads from is the ELEMENT's, not the group's. Everything
-	// else nested is still named and refused.
-	if dt.ID() == dtype.TypeList {
+	// A LIST of a primitive in the standard layout is read by listCol, which owns its
+	// level machine, from the ELEMENT's leaf, not the group's.
+	if dt.IsListLike() {
 		// Readable elements are the fixed-width types plus String and Binary. The
 		// gate was IsFixedWidth alone, which excluded String — the most common
 		// element type in real Parquet after the integers — because String has no
@@ -529,23 +523,26 @@ func fieldType(sc *schema.Schema, n schema.Node) (dtype.DataType, []int, error) 
 		// newListElems, which knows which accumulators exist; this only has to
 		// decide whether to hand the column a leaf.
 		if leaf, ok := listElementLeaf(sc, n); ok && readableElem(dt.Inner()) {
-			return dt, []int{leaf}, nil
+			return dt, []int{leaf}, nil, nil
 		}
-		return dt, nil, unsupportedNode(n, refusalFor(n))
 	}
 
-	// A STRUCT of flat fields is readable: each field is an ordinary leaf, and the
-	// only thing structCol adds is the struct's OWN validity, which none of the leaf
-	// readers produce because until now nothing above them could be null.
-	//
-	// A field that is itself nested makes structFieldLeaves decline, so struct in
-	// struct and list in struct keep the refusal they have always had — named in the
-	// schema, refused on read.
+	// A STRUCT of flat fields is read by structCol: each field is an ordinary leaf, and
+	// the only thing structCol adds is the struct's OWN validity, which none of the leaf
+	// readers produce because nothing above them can be null.
 	if dt.ID() == dtype.TypeStruct {
 		if leaves, ok := structFieldLeaves(sc, n); ok {
-			return dt, leaves, nil
+			return dt, leaves, nil, nil
 		}
-		return dt, nil, unsupportedNode(n, refusalFor(n))
+	}
+
+	// Any other nesting, at any depth, is read by deepCol (step 556), where its shape
+	// is one deepCol reads.
+	if dt.IsNested() {
+		if sh, leaves, ok := deepShape(sc, n, dt); ok {
+			return dt, leaves, sh, nil
+		}
+		return dt, nil, nil, unsupportedNode(n, refusalFor(n))
 	}
 
 	// Otherwise readable means exactly one thing: a primitive, not repeated,
@@ -554,14 +551,14 @@ func fieldType(sc *schema.Schema, n schema.Node) (dtype.DataType, []int, error) 
 		if leaf := sc.ColumnIndexByNode(n); leaf >= 0 {
 			c := sc.Column(leaf)
 			if _, err := leafType(c); err != nil {
-				return dt, nil, err // a physical type ursus has no mapping for
+				return dt, nil, nil, err // a physical type ursus has no mapping for
 			}
 			if c.MaxDefinitionLevel() <= 1 && c.MaxRepetitionLevel() == 0 {
-				return dt, []int{leaf}, nil
+				return dt, []int{leaf}, nil, nil
 			}
 		}
 	}
-	return dt, nil, unsupportedNode(n, refusalFor(n))
+	return dt, nil, nil, unsupportedNode(n, refusalFor(n))
 }
 
 // structFieldLeaves gives the leaf column index of every field of a struct, in
@@ -611,22 +608,25 @@ func readableElem(elem dtype.DataType) bool {
 	return elem.IsFixedWidth()
 }
 
-// listElementLeaf finds the leaf column a LIST's elements live in.
+// listElementLeaf finds the leaf column a LIST's elements live in, for listCol.
 //
-// Only the three-level encoding is recognised: list -> repeated group -> element.
-// A shape this does not match is still NAMED as a list by nodeType; it simply
-// cannot be read, which is the same answer as before this step.
+// Only the standard three-level encoding is recognised: list -> repeated group ->
+// element, a primitive that is not repeated. Every other layout of a list is read by
+// deepCol (step 556).
 func listElementLeaf(sc *schema.Schema, n schema.Node) (int, bool) {
 	g, ok := n.(*schema.GroupNode)
-	if !ok || g.NumFields() != 1 {
+	if !ok || g.NumFields() != 1 || n.RepetitionType() == parquet.Repetitions.Repeated {
+		return -1, false
+	}
+	if _, list := g.LogicalType().(schema.ListLogicalType); !list {
 		return -1, false
 	}
 	rep, ok := g.Field(0).(*schema.GroupNode)
-	if !ok || rep.NumFields() != 1 {
+	if !ok || rep.RepetitionType() != parquet.Repetitions.Repeated || twoLevel(rep) {
 		return -1, false
 	}
 	el := rep.Field(0)
-	if el.Type() != schema.Primitive {
+	if el.Type() != schema.Primitive || el.RepetitionType() == parquet.Repetitions.Repeated {
 		return -1, false
 	}
 	leaf := sc.ColumnIndexByNode(el)
@@ -680,20 +680,28 @@ func nodeType(sc *schema.Schema, n schema.Node) dtype.DataType {
 	if !ok {
 		return dtype.Null
 	}
+	var dt dtype.DataType
 	switch g.LogicalType().(type) {
 	case schema.ListLogicalType:
+		dt = dtype.List(dtype.Null)
 		if el, ok := listElement(sc, g); ok {
-			return dtype.List(el)
+			dt = dtype.List(el)
 		}
-		return dtype.List(dtype.Null)
 	case schema.MapLogicalType:
 		// Arrow represents a MAP as a list of key/value structs, and so does this.
+		dt = dtype.List(dtype.Null)
 		if kv, ok := mapEntry(sc, g); ok {
-			return dtype.List(kv)
+			dt = dtype.List(kv)
 		}
-		return dtype.List(dtype.Null)
+	default:
+		dt = structType(sc, g)
 	}
-	return structType(sc, g)
+	// A repeated group outside a LIST is a list of its own type, as a repeated
+	// primitive is (step 556): it was named the Struct alone, one row for many.
+	if g.RepetitionType() == parquet.Repetitions.Repeated {
+		return dtype.List(dt)
+	}
+	return dt
 }
 
 // structType maps a group's fields, naming what it can.
@@ -720,16 +728,28 @@ func structType(sc *schema.Schema, g *schema.GroupNode) dtype.DataType {
 }
 
 // listElement unwraps list -> repeated group -> element, returning the element
-// type. ok is false for any other shape.
+// type; or, in a legacy two-level layout (twoLevel), the repeated field itself, a
+// primitive or a Struct (step 556). ok is false for any other shape.
 func listElement(sc *schema.Schema, g *schema.GroupNode) (dtype.DataType, bool) {
 	if g.NumFields() != 1 {
 		return dtype.Null, false
 	}
-	rep, ok := g.Field(0).(*schema.GroupNode)
-	if !ok || rep.NumFields() != 1 {
-		return dtype.Null, false
+	r := g.Field(0)
+	if !twoLevel(r) {
+		return nodeType(sc, r.(*schema.GroupNode).Field(0)), true
 	}
-	return nodeType(sc, rep.Field(0)), true
+	if rg, ok := r.(*schema.GroupNode); ok {
+		return structType(sc, rg), true
+	}
+	leaf := sc.ColumnIndexByNode(r)
+	if leaf < 0 {
+		return dtype.Null, true
+	}
+	dt, err := leafType(sc.Column(leaf))
+	if err != nil {
+		return dtype.Null, true
+	}
+	return dt, true
 }
 
 // mapEntry unwraps map -> repeated key_value -> {key, value} into a Struct.

@@ -136,6 +136,11 @@ type Field struct {
 	Type       Type
 	ListSize   int32 // a FixedSizeList's size, 0 for any other type
 	Dictionary bool
+
+	// Children are the field's own, in order, as SchemaFields reads them, so a
+	// FixedSizeList inside a List or a Struct is seen too (step 556); nil from any
+	// other walk.
+	Children []Field
 }
 
 // Schema is what a walk of a Schema table found: its top-level fields, and what the
@@ -176,6 +181,8 @@ type walker struct {
 	// compressed by Zstandard: its frames are checked once the body is read
 	// (checkZstd).
 	zstd zstdBuffers
+	// children is whether a Field keeps its children, which only SchemaFields asks.
+	children bool
 }
 
 // zstdBuffers is a Zstandard batch's buffers: what the batch is, and where each lies
@@ -380,10 +387,11 @@ func (w *walker) schema(at uint32) (*Schema, error) {
 		if err != nil {
 			return nil, err
 		}
-		views, err := w.field(f, 1, s)
+		fd, views, err := w.field(f, 1, s)
 		if err != nil {
 			return nil, err
 		}
+		s.Fields = append(s.Fields, fd)
 		s.views += views
 	}
 	if err := w.keyValues(t, 2, "a schema's custom metadata"); err != nil {
@@ -397,88 +405,93 @@ func (w *walker) schema(at uint32) (*Schema, error) {
 
 // field walks the Field table at at, depth levels down, a top-level field at 1, into
 // s: its name, its type, its dictionary encoding, its children and its custom
-// metadata, as fieldFromFB reads them. It is how many view columns a batch holding
-// it counts: those of its type, and of its children where its type is built of
-// them, but none for a dictionary-encoded field, whose values a dictionary batch
-// holds; those are its dictionary's, in s.
-func (w *walker) field(at uint32, depth int, s *Schema) (int, error) {
+// metadata, as fieldFromFB reads them. It is the Field, its children in it where the
+// walk keeps them, and how many view columns a batch holding it counts: those of its
+// type, and of its children where its type is built of them, but none for a
+// dictionary-encoded field, whose values a dictionary batch holds; those are its
+// dictionary's, in s.
+func (w *walker) field(at uint32, depth int, s *Schema) (Field, int, error) {
 	if depth > MaxDepth {
-		return 0, w.fail("fields nest past %d levels", MaxDepth)
+		return Field{}, 0, w.fail("fields nest past %d levels", MaxDepth)
 	}
 	if err := w.spend(fieldCost, "fields"); err != nil {
-		return 0, err
+		return Field{}, 0, err
 	}
 	t, err := w.table(at, "a field")
 	if err != nil {
-		return 0, err
+		return Field{}, 0, err
 	}
 	nameAt, nameLen, err := w.text(t, 0, "a field's name")
 	if err != nil {
-		return 0, err
+		return Field{}, 0, err
 	}
 	if err := w.scalar(t, 1, 1, "a field's nullable"); err != nil {
-		return 0, err
+		return Field{}, 0, err
 	}
 	typ := TypeNone
 	if p, ok, err := w.slot(t, 2, 1, "a field's type tag"); err != nil {
-		return 0, err
+		return Field{}, 0, err
 	} else if ok {
 		typ = Type(w.b.u8(p))
 	}
 	tt, ok, err := w.ref(t, 3, "a field's type")
 	if err != nil {
-		return 0, err
+		return Field{}, 0, err
 	}
 	if !ok {
-		return 0, w.fail("a field at byte %d has no type", at)
+		return Field{}, 0, w.fail("a field at byte %d has no type", at)
 	}
 	size, err := w.typeTable(typ, tt)
 	if err != nil {
-		return 0, err
+		return Field{}, 0, err
 	}
 	enc, dict, err := w.ref(t, 4, "a field's dictionary encoding")
 	if err != nil {
-		return 0, err
+		return Field{}, 0, err
 	}
 	var id int64
 	if dict {
 		if id, err = w.encoding(enc); err != nil {
-			return 0, err
+			return Field{}, 0, err
 		}
 	}
 	start, n, _, err := w.vector(t, 5, 4, "a field's children")
 	if err != nil {
-		return 0, err
+		return Field{}, 0, err
 	}
+	var kids []Field
 	views := 0
 	for i := range n {
 		c, err := w.elem(start, i, "a field's child")
 		if err != nil {
-			return 0, err
+			return Field{}, 0, err
 		}
-		v, err := w.field(c, depth+1, s)
+		k, v, err := w.field(c, depth+1, s)
 		if err != nil {
-			return 0, err
+			return Field{}, 0, err
+		}
+		if w.children {
+			kids = append(kids, k)
 		}
 		if typ.nested() {
 			views += v
 		}
 	}
 	if err := w.keyValues(t, 6, "a field's custom metadata"); err != nil {
-		return 0, err
+		return Field{}, 0, err
 	}
 	if typ.view() {
 		views++
 	}
-	if depth == 1 {
-		s.Fields = append(s.Fields, Field{Name: string(w.b[nameAt : nameAt+nameLen]), Type: typ,
-			ListSize: size, Dictionary: dict})
+	fd := Field{Type: typ, ListSize: size, Dictionary: dict, Children: kids}
+	if depth == 1 || w.children {
+		fd.Name = string(w.b[nameAt : nameAt+nameLen])
 	}
 	if dict {
 		s.dicts[id] = max(s.dicts[id], views)
-		return 0, nil
+		return fd, 0, nil
 	}
-	return views, nil
+	return fd, views, nil
 }
 
 // typeTable walks the table at at of a field's type, typ, as concreteTypeFromFB reads
@@ -692,8 +705,8 @@ func (w *walker) dictionaryBatch(at uint32, s *Schema, body int64) error {
 
 // SchemaFields is the top-level fields of the Arrow schema in raw, an IPC stream
 // whose first message is a Schema, as Arrow's writers keep it in a Parquet footer
-// under "ARROW:schema". Its first message is walked whole; an error says what was
-// found wrong, bytes that are not one.
+// under "ARROW:schema", each with its children (step 556). Its first message is
+// walked whole; an error says what was found wrong, bytes that are not one.
 //
 // A message is a 32-bit length, after the continuation marker 0xFFFFFFFF where the
 // writer wrote one (Arrow 0.15 and after), and a flatbuffer of that length.
@@ -718,6 +731,7 @@ func SchemaFields(raw []byte) ([]Field, error) {
 	if err != nil {
 		return nil, err
 	}
+	w.children = true
 	kind, header, _, err := w.message()
 	if err != nil {
 		return nil, err
