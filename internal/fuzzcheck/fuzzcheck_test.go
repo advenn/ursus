@@ -225,10 +225,27 @@ func TestAnAllocationPastTheBoundFails(t *testing.T) {
 	mustPass(t, run(Limits{Alloc: 64 << 20}, allocate(1)))
 }
 
+// quiet waits, up to a second, for the process's goroutines to stop ending: a
+// goroutine of the test's that ends during a call hides one the call leaks, the count
+// being the process's.
+func quiet() {
+	deadline := time.Now().Add(time.Second)
+	n := runtime.NumGoroutine()
+	for time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		m := runtime.NumGoroutine()
+		if m == n {
+			return
+		}
+		n = m
+	}
+}
+
 func TestALeakedGoroutineFails(t *testing.T) {
 	defer func(d time.Duration) { settle = d }(settle)
 	settle = 100 * time.Millisecond
 
+	quiet()
 	release := make(chan struct{})
 	gone := make(chan struct{})
 	f := run(Limits{}, func() error {
@@ -244,6 +261,35 @@ func TestALeakedGoroutineFails(t *testing.T) {
 		go time.Sleep(20 * time.Millisecond)
 		return nil
 	}))
+}
+
+// TestTheWatchdogHidesNoLeak: calls back to back, every other one leaking a
+// goroutine, each leak failed (step 557). The watchdog was a goroutine of each call's
+// own, which ended a moment after its call: the next call counted it at its start and
+// saw it end, and a goroutine that call leaked left the count where it began. The
+// watcher is no leak itself.
+func TestTheWatchdogHidesNoLeak(t *testing.T) {
+	defer func(d time.Duration) { settle = d }(settle)
+	settle = 50 * time.Millisecond
+
+	for i := range 20 {
+		mustPass(t, run(Limits{}, func() error { return nil }))
+		release, gone := make(chan struct{}), make(chan struct{})
+		f := run(Limits{}, func() error {
+			go leakyWait(release, gone)
+			return nil
+		})
+		close(release)
+		<-gone
+		if !f.failed() {
+			t.Fatalf("call %d: a leaked goroutine passed (logged: %q)", i, f.logs)
+		}
+		// The leaked goroutine's own end, a moment after gone, is the test's.
+		quiet()
+	}
+	if n := leaks(allStacks()); n != 0 {
+		t.Errorf("the watcher counted as %d leaks:\n%s", n, allStacks())
+	}
 }
 
 //go:noinline
