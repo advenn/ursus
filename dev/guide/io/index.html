@@ -1908,7 +1908,13 @@ field IDs, the names Apache Iceberg gives columns, on a column, a Struct's field
 (<code>{"s", "x"}</code>) or a List's element (<code>{"l", "element"}</code>), and <code>ParquetFieldIDs(ctx,
 path)</code> reads a file's. Nested columns are read and written at any depth: a list of
 lists, a list of structs, a struct of lists or of structs, and an Array inside any of
-them. Before 0.9.0, only a List of a primitive and a Struct of primitive fields were.</p>
+them. Before 0.9.0, only a List of a primitive and a Struct of primitive fields were.
+A Parquet MAP reads as a List of Structs of its key and value, ursus having no Map
+type, and <code>WithParquetMap("m")</code> writes such a List, its fields named <code>key</code> and
+<code>value</code>, as a MAP, the form Apache Iceberg, Spark and Hive write a map in; a nested
+one is named by its path, <code>WithParquetMap("s", "m")</code> or <code>WithParquetMap("l",
+"element")</code>. Without it the List is written as a list of structs. A null key or entry
+cannot be written as a MAP and is refused.</p>
 <p><em>New in 0.6.7:</em> <code>ScanParquet(dir)</code> reads every file below a directory as one frame,
 as Polars' <code>scan_parquet</code> does, and reads a hive dataset's partitions: each directory
 named <code>key=value</code> gives the rows of the files beneath it a column <code>key</code>, after the
