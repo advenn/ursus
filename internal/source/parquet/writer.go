@@ -2,6 +2,8 @@ package parquet
 
 import (
 	"io"
+	"slices"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/apache/arrow-go/v18/parquet"
@@ -42,6 +44,10 @@ type WriteOptions struct {
 
 	// FieldIDs are the field IDs of columns and nested fields (step 555).
 	FieldIDs []FieldID
+
+	// Maps are the paths of the Lists written as a MAP, as a field ID's path names a
+	// column or a nested field (step 558).
+	Maps [][]string
 }
 
 // DefaultWriteOptions returns Snappy, 128k-row groups, statistics on.
@@ -75,6 +81,8 @@ type Writer struct {
 	rg   file.BufferedRowGroupWriter
 	rows int
 
+	maps mapPaths // the Lists written as a MAP (step 558)
+
 	defs []int16 // reused per column
 }
 
@@ -86,9 +94,13 @@ func NewWriter(w io.Writer, s *dtype.Schema, o WriteOptions) (*Writer, error) {
 	if err != nil {
 		return nil, err
 	}
+	maps, err := writeMaps(s, o.Maps)
+	if err != nil {
+		return nil, err
+	}
 	nodes := make(schema.FieldList, s.Len())
 	for i, f := range s.All() {
-		n, err := toNode(f, []string{f.Name}, ids)
+		n, err := toNode(f, []string{f.Name}, nodeOpts{ids: ids, maps: maps})
 		if err != nil {
 			return nil, err
 		}
@@ -115,7 +127,7 @@ func NewWriter(w io.Writer, s *dtype.Schema, o WriteOptions) (*Writer, error) {
 	var arrow *string
 	if hasArray(s) {
 		// An Array's size, in the footer, as Arrow's writers keep it (arrowschema.go).
-		v, err := arrowSchemaValue(s)
+		v, err := arrowSchemaValue(s, maps)
 		if err != nil {
 			return nil, err
 		}
@@ -132,7 +144,7 @@ func NewWriter(w io.Writer, s *dtype.Schema, o WriteOptions) (*Writer, error) {
 	if err != nil {
 		return nil, uerr.Wrap(err, uerr.KindIO, "sink_parquet", "starting the file")
 	}
-	return &Writer{w: pw, opts: o, schema: s}, nil
+	return &Writer{w: pw, opts: o, schema: s, maps: maps}, nil
 }
 
 // writeOnly hides everything but Write, so a destination that happens to be an
@@ -193,7 +205,11 @@ func (w *Writer) appendRows(b *data.Batch) error {
 	// rg.Column counts LEAVES, not columns: a struct has one per field.
 	leaf := 0
 	for _, c := range b.Columns() {
-		for _, l := range shred(c) {
+		leaves, err := shred(c, w.maps)
+		if err != nil {
+			return err
+		}
+		for _, l := range leaves {
 			cw, err := w.rg.Column(leaf)
 			if err != nil {
 				return uerr.Wrap(err, uerr.KindIO, "sink_parquet",
@@ -233,19 +249,26 @@ type leafData struct {
 // to the definition level where it is present, a list's repeated group one more where
 // it holds an element, and that group one to the repetition level of every element
 // after its list's first. shredder walks a row down the column's tree.
-func shred(c *data.Column) []leafData {
+//
+// A List that maps names is a MAP (step 558): its entry is the repeated group itself
+// and its key REQUIRED, so neither adds a definition level, and a null entry or key,
+// which a MAP cannot hold, is refused.
+func shred(c *data.Column, maps mapPaths) ([]leafData, error) {
 	n := c.Len()
 	if c.DType().IsNested() {
-		s := &shredder{}
-		root := s.plan(c, false)
+		s := &shredder{maps: maps}
+		root := s.plan(c, []string{c.Name()}, false)
 		for row := range n {
 			s.value(root, row, 0, 0, 0)
+			if s.err != nil {
+				return nil, s.err
+			}
 		}
 		out := make([]leafData, len(s.leaves))
 		for i, l := range s.leaves {
 			out[i] = *l
 		}
-		return out
+		return out, nil
 	}
 
 	l := leafData{col: c, defs: make([]int16, n)}
@@ -255,7 +278,7 @@ func shred(c *data.Column) []leafData {
 			l.rows = append(l.rows, row)
 		}
 	}
-	return []leafData{l}
+	return []leafData{l}, nil
 }
 
 // shredNode is a node of a nested column as shredder walks it: a Struct's fields, a
@@ -268,21 +291,37 @@ type shredNode struct {
 	leaf  *leafData
 	// repeated is whether a leaf is under a list, and has repetition levels.
 	repeated bool
+	// required is a node written REQUIRED, a MAP's entry and its key: it adds no
+	// definition level, and a null in it is refused, the map and what it is named.
+	required      bool
+	mapName, what string
 }
 
-type shredder struct{ leaves []*leafData }
+type shredder struct {
+	leaves []*leafData
+	maps   mapPaths
+	err    error // the first null a REQUIRED node holds
+}
 
-// plan is the tree of c, its leaves in the order toNode writes them.
-func (s *shredder) plan(c *data.Column, repeated bool) *shredNode {
+// plan is the tree of c, at path, its leaves in the order toNode writes them.
+func (s *shredder) plan(c *data.Column, path []string, repeated bool) *shredNode {
 	n := &shredNode{col: c, repeated: repeated}
 	switch dt := c.DType(); {
 	case dt.ID() == dtype.TypeStruct:
-		for _, f := range c.Fields() {
-			n.kids = append(n.kids, s.plan(f, repeated))
+		for i, f := range c.Fields() {
+			n.kids = append(n.kids, s.plan(f, slices.Concat(path, []string{dt.Fields()[i].Name}), repeated))
 		}
 	case dt.IsListLike():
 		n.list, n.lists = true, c.Lists()
-		n.kids = []*shredNode{s.plan(n.lists.Child(), true)}
+		e := s.plan(n.lists.Child(), slices.Concat(path, []string{elementSegment}), true)
+		n.kids = []*shredNode{e}
+		if s.maps.has(path) {
+			// A MAP's entry is its repeated group, and its key REQUIRED (nestedNode).
+			name := strings.Join(path, ".")
+			e.required, e.mapName, e.what = true, name, "entry"
+			k := e.kids[0]
+			k.required, k.mapName, k.what = true, name, "key"
+		}
 	default:
 		n.leaf = &leafData{col: c}
 		s.leaves = append(s.leaves, n.leaf)
@@ -293,11 +332,23 @@ func (s *shredder) plan(c *data.Column, repeated bool) *shredNode {
 // value shreds row i of n, whose parent is present at the definition level def, the
 // first level it gives at the repetition level rep, under rl lists.
 func (s *shredder) value(n *shredNode, i int, def, rep, rl int16) {
+	if s.err != nil {
+		return
+	}
 	if !n.col.IsValid(i) {
+		if n.required {
+			s.err = uerr.New(uerr.KindValue, "sink_parquet",
+				"map %q holds a null %s, which a Parquet MAP cannot hold", n.mapName, n.what).
+				Hint("drop the null %ss first, or write the column without WithParquetMap, as a list of structs",
+					n.what)
+			return
+		}
 		s.absent(n, def, rep)
 		return
 	}
-	def++ // n itself, OPTIONAL
+	if !n.required {
+		def++ // n itself, OPTIONAL
+	}
 	switch {
 	case n.leaf != nil:
 		n.emit(def, rep)

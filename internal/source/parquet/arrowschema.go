@@ -3,7 +3,9 @@ package parquet
 import (
 	"bytes"
 	"encoding/base64"
+	"slices"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
 
@@ -133,8 +135,9 @@ func withHint(dt dtype.DataType, h arrowHint, top bool) dtype.DataType {
 	case dt.ID() == dtype.TypeList:
 		inner := dt.Inner()
 		switch h.typ {
+		// A Map's one child is its entries, the Struct of its key and value (step 558).
 		case arrowmeta.TypeList, arrowmeta.TypeLargeList, arrowmeta.TypeFixedSizeList,
-			arrowmeta.TypeListView, arrowmeta.TypeLargeListView:
+			arrowmeta.TypeListView, arrowmeta.TypeLargeListView, arrowmeta.TypeMap:
 			if len(h.kids) == 1 {
 				inner = withHint(inner, h.kids[0], false)
 			}
@@ -191,11 +194,19 @@ func holdsArray(dt dtype.DataType) bool {
 	return false
 }
 
-// arrowSchemaValue is s's Arrow schema as Arrow's writers keep it in a footer.
-func arrowSchemaValue(s *dtype.Schema) (string, error) {
+// arrowSchemaValue is s's Arrow schema as Arrow's writers keep it in a footer, each
+// List that maps names an Arrow Map, as the file holds it (step 558).
+func arrowSchemaValue(s *dtype.Schema, maps mapPaths) (string, error) {
 	as, err := arrowout.Schema(s)
 	if err != nil {
 		return "", err
+	}
+	if len(maps) > 0 {
+		fields := as.Fields()
+		for i := range fields {
+			fields[i].Type = asMaps(fields[i].Type, []string{fields[i].Name}, maps)
+		}
+		as = arrow.NewSchema(fields, nil)
 	}
 	var b bytes.Buffer
 	w := ipc.NewWriter(&b, ipc.WithSchema(as))
@@ -203,4 +214,32 @@ func arrowSchemaValue(s *dtype.Schema) (string, error) {
 		return "", uerr.Wrap(err, uerr.KindInternal, "sink_parquet", "writing the Arrow schema")
 	}
 	return base64.StdEncoding.EncodeToString(b.Bytes()), nil
+}
+
+// asMaps is t, the Arrow type arrowout gives the column or field at path, with each
+// List that maps names, at any depth, the Arrow Map of its Struct's key and value.
+// writeMaps checked each is a List of a Struct of two fields.
+func asMaps(t arrow.DataType, path []string, maps mapPaths) arrow.DataType {
+	switch t := t.(type) {
+	case *arrow.ListType:
+		e := t.ElemField()
+		e.Type = asMaps(e.Type, slices.Concat(path, []string{elementSegment}), maps)
+		if st, ok := e.Type.(*arrow.StructType); ok && maps.has(path) {
+			key, value := st.Field(0), st.Field(1)
+			key.Nullable = false
+			return arrow.MapOfFields(key, value)
+		}
+		return arrow.ListOfField(e)
+	case *arrow.FixedSizeListType:
+		e := t.ElemField()
+		e.Type = asMaps(e.Type, slices.Concat(path, []string{elementSegment}), maps)
+		return arrow.FixedSizeListOfField(t.Len(), e)
+	case *arrow.StructType:
+		fs := t.Fields()
+		for i := range fs {
+			fs[i].Type = asMaps(fs[i].Type, slices.Concat(path, []string{fs[i].Name}), maps)
+		}
+		return arrow.StructOf(fs...)
+	}
+	return t
 }

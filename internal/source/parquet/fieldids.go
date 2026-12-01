@@ -47,8 +47,10 @@ func (s *Source) FieldIDs(ctx context.Context) (ids []FieldID, err error) {
 // field of its repeated group, in the standard three-level layout, or the repeated
 // node itself in the two-level one (twoLevel); its path segment is "element", and the
 // repeated group between holds no ID ursus reports. A repeated group outside a LIST
-// is a list of itself, so its fields are its element's (step 556). Any other group's
-// children are named by their names.
+// is a list of itself, so its fields are its element's (step 556). A MAP is a list
+// whose repeated group is its element (step 558), so its key and value are at
+// "element" then "key" and "value", as the List of Structs it reads as names them.
+// Any other group's children are named by their names.
 func fieldIDsOf(root *schema.GroupNode) []FieldID {
 	var out []FieldID
 	// element is whether n is a list's element, a two-level list's repeated node.
@@ -61,9 +63,9 @@ func fieldIDsOf(root *schema.GroupNode) []FieldID {
 		if !ok {
 			return
 		}
-		if isListGroup(g) && g.NumFields() == 1 {
+		if (isListGroup(g) || isMapGroup(g)) && g.NumFields() == 1 {
 			el, two := g.Field(0), true
-			if rg, ok := el.(*schema.GroupNode); ok && !twoLevel(rg) {
+			if rg, ok := el.(*schema.GroupNode); ok && !isMapGroup(g) && !twoLevel(rg) {
 				el, two = rg.Field(0), false
 			}
 			walk(el, slices.Concat(path, []string{elementSegment}), two)
@@ -91,6 +93,16 @@ func isListGroup(g *schema.GroupNode) bool {
 		return true
 	}
 	return g.ConvertedType() == schema.ConvertedTypes.List
+}
+
+// isMapGroup reports whether g is annotated MAP, or MAP_KEY_VALUE as old writers
+// annotate one, by its logical type or its converted one.
+func isMapGroup(g *schema.GroupNode) bool {
+	if _, ok := g.LogicalType().(schema.MapLogicalType); ok {
+		return true
+	}
+	ct := g.ConvertedType()
+	return ct == schema.ConvertedTypes.Map || ct == schema.ConvertedTypes.MapKeyValue
 }
 
 // fieldIDs is the IDs to write, by path (pathKey).
@@ -142,27 +154,6 @@ func writeIDs(s *dtype.Schema, ids []FieldID) (fieldIDs, error) {
 
 // hasPath reports whether path names a column of s or a field nested in one.
 func hasPath(s *dtype.Schema, path []string) bool {
-	if len(path) == 0 {
-		return false
-	}
-	i := s.IndexOf(path[0])
-	if i < 0 {
-		return false
-	}
-	t := s.Field(i).Type
-	for _, seg := range path[1:] {
-		switch {
-		case t.IsListLike() && seg == elementSegment:
-			t = t.Inner()
-		case t.ID() == dtype.TypeStruct:
-			k := slices.IndexFunc(t.Fields(), func(f dtype.Field) bool { return f.Name == seg })
-			if k < 0 {
-				return false
-			}
-			t = t.Fields()[k].Type
-		default:
-			return false
-		}
-	}
-	return true
+	_, ok := typeAt(s, path)
+	return ok
 }

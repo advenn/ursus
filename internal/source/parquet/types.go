@@ -250,18 +250,34 @@ func unsupportedColumn(c *schema.Column, format string, args ...any) *uerr.Error
 // column written REQUIRED cannot hold a null ever again, and ursus's nullability
 // is a property of the batch in hand rather than a guarantee about the data — a
 // filter that happens to remove every null would otherwise write a file that
-// rejects the same data tomorrow.
-func toNode(f dtype.Field, path []string, ids fieldIDs) (schema.Node, error) {
-	rep := parquet.Repetitions.Optional
+// rejects the same data tomorrow. A MAP's key is the one exception (mapNode): Parquet
+// requires it.
+func toNode(f dtype.Field, path []string, o nodeOpts) (schema.Node, error) {
+	return toNodeAs(f, parquet.Repetitions.Optional, path, o)
+}
+
+// nodeOpts is what toNode writes beyond a field's type: the field IDs (step 555), and
+// the Lists written as a MAP (step 558), each by its path.
+type nodeOpts struct {
+	ids  fieldIDs
+	maps mapPaths
+}
+
+// toNodeAs is toNode at the repetition rep: REQUIRED for a MAP's key alone, which
+// writeMaps holds to a type that is not nested.
+func toNodeAs(f dtype.Field, rep parquet.Repetition, path []string, o nodeOpts) (schema.Node, error) {
 	name := f.Name
-	id := ids.of(path) // its field ID, or -1 (step 555)
+	id := o.ids.of(path) // its field ID, or -1 (step 555)
 
 	// A List, an Array and a Struct, nested at any depth (step 556): a List of a
 	// primitive and a Struct of primitive fields since step 81, which were refused
 	// before it, so a file ursus read it could not write back.
 	switch f.Type.ID() {
 	case dtype.TypeList, dtype.TypeArray, dtype.TypeStruct:
-		return nestedNode(f, path, ids)
+		if rep != parquet.Repetitions.Optional {
+			return nil, uerr.Internalf("sink_parquet: %q, of type %s, written %v", strings.Join(path, "."), f.Type, rep)
+		}
+		return nestedNode(f, path, o)
 	}
 
 	switch f.Type.ID() {
@@ -375,28 +391,58 @@ func toNode(f dtype.Field, path []string, ids fieldIDs) (schema.Node, error) {
 // A Struct of no fields, at any depth, is refused first, as Polars refuses it (step
 // 518): it would be a group of no columns, which Parquet has not, and no leaf would
 // carry its rows.
-func nestedNode(f dtype.Field, path []string, ids fieldIDs) (schema.Node, error) {
+//
+// A List that WithParquetMap names is a MAP (step 558):
+//
+//	optional group m (MAP) { repeated group key_value { required K key; optional V value } }
+func nestedNode(f dtype.Field, path []string, o nodeOpts) (schema.Node, error) {
 	if holdsEmptyStruct(f.Type) {
 		return nil, uerr.New(uerr.KindUnsupported, "sink_parquet",
 			"cannot write column %q of type %s to Parquet: a Struct of no fields would be a group of no columns, "+
 				"which Parquet has not", f.Name, f.Type).
 			Hint("give the struct a field, or drop the column")
 	}
-	inner := func(fd dtype.Field, seg string) (schema.Node, error) {
-		n, err := toNode(fd, slices.Concat(path, []string{seg}), ids)
+	// inner is the node of fd, the element, field, key or value what, at path then
+	// segs.
+	inner := func(fd dtype.Field, rep parquet.Repetition, what string, segs ...string) (schema.Node, error) {
+		n, err := toNodeAs(fd, rep, slices.Concat(path, segs), o)
 		// A nested element or field has said which of its own it cannot write, by its
 		// path; a primitive one is named here.
 		if err != nil && !fd.Type.IsNested() {
 			return nil, uerr.New(uerr.KindUnsupported, "sink_parquet",
 				"cannot write column %q of type %s to Parquet", strings.Join(path, "."), f.Type).
-				Hint("its %s %q: %v", map[bool]string{true: "element", false: "field"}[f.Type.IsListLike()], fd.Name, err)
+				Hint("its %s %q: %v", what, fd.Name, err)
 		}
 		return n, err
+	}
+	opt := parquet.Repetitions.Optional
+	if o.maps.has(path) {
+		// writeMaps checked the type: a List of Structs of the fields key and value,
+		// the key not nested. The key is REQUIRED, as LogicalTypes.md has it, and the
+		// entry, the repeated group, has no null of its own: the shredder refuses a
+		// null key or entry as it writes.
+		kv := f.Type.Inner().Fields()
+		key, err := inner(kv[0], parquet.Repetitions.Required, "key", elementSegment, kv[0].Name)
+		if err != nil {
+			return nil, err
+		}
+		value, err := inner(kv[1], opt, "value", elementSegment, kv[1].Name)
+		if err != nil {
+			return nil, err
+		}
+		entry, err := schema.NewGroupNode("key_value", parquet.Repetitions.Repeated, schema.FieldList{key, value},
+			o.ids.of(slices.Concat(path, []string{elementSegment})))
+		if err != nil {
+			return nil, uerr.Wrap(err, uerr.KindInternal, "sink_parquet", "building %q", f.Name)
+		}
+		return schema.NewGroupNodeLogical(f.Name, opt, schema.FieldList{entry}, schema.MapLogicalType{},
+			o.ids.of(path))
 	}
 	// An Array is written as a List is, as Polars writes one, its size in the
 	// footer's Arrow schema (step 341).
 	if f.Type.IsListLike() {
-		el, err := inner(dtype.Field{Name: "element", Type: f.Type.Inner(), Nullable: true}, elementSegment)
+		el, err := inner(dtype.Field{Name: "element", Type: f.Type.Inner(), Nullable: true}, opt, "element",
+			elementSegment)
 		if err != nil {
 			return nil, err
 		}
@@ -404,18 +450,18 @@ func nestedNode(f dtype.Field, path []string, ids fieldIDs) (schema.Node, error)
 		if err != nil {
 			return nil, uerr.Wrap(err, uerr.KindInternal, "sink_parquet", "building %q", f.Name)
 		}
-		return schema.NewGroupNodeLogical(f.Name, parquet.Repetitions.Optional,
-			schema.FieldList{list}, schema.ListLogicalType{}, ids.of(path))
+		return schema.NewGroupNodeLogical(f.Name, opt,
+			schema.FieldList{list}, schema.ListLogicalType{}, o.ids.of(path))
 	}
 	fields := make(schema.FieldList, 0, len(f.Type.Fields()))
 	for _, fd := range f.Type.Fields() {
-		n, err := inner(fd, fd.Name)
+		n, err := inner(fd, opt, "field", fd.Name)
 		if err != nil {
 			return nil, err
 		}
 		fields = append(fields, n)
 	}
-	return schema.NewGroupNode(f.Name, parquet.Repetitions.Optional, fields, ids.of(path))
+	return schema.NewGroupNode(f.Name, opt, fields, o.ids.of(path))
 }
 
 // holdsEmptyStruct reports whether dt is a Struct of no fields or holds one, in a
@@ -644,7 +690,8 @@ func refusalFor(n schema.Node) string {
 		case schema.ListLogicalType:
 			return "repeated (list) columns are not supported"
 		case schema.MapLogicalType:
-			return "map columns are not supported"
+			// A MAP reads since step 558; this one's layout or a type in it does not.
+			return "map columns of this layout or type are not supported"
 		}
 	}
 	return "nested (struct or map) columns are not supported"
@@ -752,7 +799,9 @@ func listElement(sc *schema.Schema, g *schema.GroupNode) (dtype.DataType, bool) 
 	return dt, true
 }
 
-// mapEntry unwraps map -> repeated key_value -> {key, value} into a Struct.
+// mapEntry unwraps map -> repeated key_value -> {key, value} into a Struct, the
+// element of the List a MAP reads as (step 558). A key_value group of the key alone,
+// which LogicalTypes.md allows, is not named, and its map not read.
 func mapEntry(sc *schema.Schema, g *schema.GroupNode) (dtype.DataType, bool) {
 	if g.NumFields() != 1 {
 		return dtype.Null, false

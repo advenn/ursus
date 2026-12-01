@@ -15,6 +15,7 @@ on:
       # The nested job reads ursus's own Parquet files (step 556).
       - 'internal/source/parquet/**'
       - 'oracle_parquetnested_test.go'
+      - 'oracle_parquetmap_test.go'
   workflow_dispatch:
 
 # A newer push to a pull request cancels the run it supersedes (step 540); a run by
@@ -88,3 +89,13 @@ jobs:
 
       - name: pyarrow and Polars read each file
         run: python -m bench.scripts.oracle.read_ursus_nested "${{ runner.temp }}/nested"
+
+      # Step 558: each frame of the parquetmap group's roundtrip cases, written by ursus
+      # with each map a Parquet MAP, read back by pyarrow as maps and by Polars.
+      - name: ursus writes each frame of maps
+        env:
+          URSUS_MAPS_OUT: ${{ runner.temp }}/maps
+        run: go test -count=1 -run '^TestParquetMapsForPyarrow$' .
+
+      - name: pyarrow and Polars read each file of maps
+        run: python -m bench.scripts.oracle.read_ursus_maps "${{ runner.temp }}/maps"

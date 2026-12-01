@@ -46,7 +46,13 @@ import (
 // for old files, as pyarrow reads them: a repeated primitive, or a repeated group of
 // several fields or named "array" or ending in "_tuple", is itself the element, and a
 // required one; a repeated field outside a LIST is a required list of required
-// elements of its own type. A MAP is left to step P2.
+// elements of its own type.
+//
+// A MAP (step 558, P2) is a list whose repeated group, key_value, is its element: a
+// Struct of the key and the value, required, as a two-level list's group of several
+// fields is. So it reads as a List of that Struct, as Polars reads it, ursus having no
+// Map type. The legacy MAP_KEY_VALUE annotation, on the outer group or on the
+// repeated one, is a MAP's as well: arrow-go gives both the MAP logical type.
 
 // lv is the definition and repetition levels of a node: the counts of the
 // non-required and of the repeated nodes from the root down to it, it included.
@@ -128,7 +134,14 @@ func (b *shaper) value(n schema.Node, dt dtype.DataType, parent, slot lv) (*shap
 			r := g.Field(0)
 			return b.list(dt, at.def, r, at.child(r), slot, twoLevel(r))
 		case schema.MapLogicalType:
-			return nil, false
+			if g.NumFields() != 1 || g.Field(0).RepetitionType() != parquet.Repetitions.Repeated {
+				return nil, false
+			}
+			r, ok := g.Field(0).(*schema.GroupNode)
+			if !ok {
+				return nil, false
+			}
+			return b.list(dt, at.def, r, at.child(r), slot, true)
 		}
 		return b.group(g, dt, at, slot)
 	}
