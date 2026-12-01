@@ -57,7 +57,9 @@ GROUPS = ["expressions", "format", "numodds", "rollmore", "dtmore",
           # step 528, a Zstandard frame's window
           "zstdwindow",
           # step 556, nested Parquet columns at any depth
-          "parquetnested"]
+          "parquetnested",
+          # step 558, Parquet maps
+          "parquetmap"]
 
 
 @dataclass

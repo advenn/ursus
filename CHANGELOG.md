@@ -19,7 +19,7 @@ Step numbers below point at those records.
 
 ## Unreleased — toward v0.9.0
 
-On master after v0.8.2: steps 554 to 556 so far, the first of v0.9's Parquet half
+On master after v0.8.2: steps 554 to 558 so far, the first of v0.9's Parquet half
 ([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
 
 ### Added
@@ -58,6 +58,22 @@ On master after v0.8.2: steps 554 to 556 so far, the first of v0.9's Parquet hal
   fixed-length bytes are read, as flat columns of them are. Files pyarrow 25.0.1 and
   Polars 2.1.0 wrote are read as they read them (the `parquetnested` oracle group),
   and on CI pyarrow and Polars read ursus's own files.
+
+- **Parquet maps, read and written** (558): a MAP column, at any depth, reads as a
+  List of Structs of its key and value, which is what a MAP holds, ursus having no
+  Map type; it was refused by name. Polars 2.x reads one as its Map type instead, a
+  difference `feature-gaps.md` records. A MAP whose repeated group older writers
+  named `map` and annotated `MAP_KEY_VALUE`, or named otherwise, reads too.
+  `WithParquetMap(path...)` writes a List of Structs of the fields `key` and `value`
+  as a MAP, the form Apache Iceberg, Spark and Hive write a map in and read one by;
+  the path is a column's, or a nested field's as a field ID's path names it. Without
+  it such a List is written as a list of structs, as before. A field ID's path names
+  a map's key as `"element", "key"` under the map, as the List of Structs it reads as
+  names it. A path that is not such a List, a nested key, or a path given twice, is
+  refused before the query runs; a null key or entry, which a MAP cannot hold, as it
+  is written. A MAP of keys alone is still refused by name. Files pyarrow 25.0.1
+  wrote are read as Polars 2.1.0 reads them (the `parquetmap` oracle group), and on CI
+  pyarrow reads ursus's maps as maps.
 
 With no option, the writer writes the same file as v0.8.2.
 

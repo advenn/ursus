@@ -25,24 +25,26 @@ import (
 	"github.com/advenn/ursus/ursustest"
 )
 
-func init() {
-	// read is the file in the param parquet; its batches of 1 and of 7 rows are the
-	// frame it reads whole, so a row straddles every read and every page.
-	read := func(in oracleInputs) *ursus.LazyFrame {
-		lf := ursus.ScanParquetBytes(in.bytes("parquet"), "t.parquet")
-		whole, err := lf.Collect(in.t.Context())
-		if err != nil {
-			return lf
-		}
-		for _, n := range []int{1, 7} {
-			got, err := lf.Collect(in.t.Context(), ursus.WithBatchSize(n))
-			if err != nil {
-				in.t.Fatalf("read in batches of %d: %v", n, err)
-			}
-			ursustest.AssertFrameEqual(in.t, got, whole)
-		}
+// readParquetParam is the file in the case's param parquet; its batches of 1 and of
+// 7 rows are the frame it reads whole, so a row straddles every read and every page.
+func readParquetParam(in oracleInputs) *ursus.LazyFrame {
+	lf := ursus.ScanParquetBytes(in.bytes("parquet"), "t.parquet")
+	whole, err := lf.Collect(in.t.Context())
+	if err != nil {
 		return lf
 	}
+	for _, n := range []int{1, 7} {
+		got, err := lf.Collect(in.t.Context(), ursus.WithBatchSize(n))
+		if err != nil {
+			in.t.Fatalf("read in batches of %d: %v", n, err)
+		}
+		ursustest.AssertFrameEqual(in.t, got, whole)
+	}
+	return lf
+}
+
+func init() {
+	read := readParquetParam
 	back := func(in oracleInputs) *ursus.LazyFrame {
 		var b bytes.Buffer
 		if err := in.df().WriteParquet(in.t.Context(), &b); err != nil {
@@ -228,11 +230,11 @@ func (rw *legacyRewrite) group(g *schema.GroupNode) (*schema.GroupNode, error) {
 }
 
 // relayout is the file r reads, its leaves' levels and values written again under
-// root, a schema of the same leaves at the same levels.
-func relayout(t *testing.T, r *file.Reader, root *schema.GroupNode) []byte {
+// root, a schema of the same leaves at the same levels, with opts.
+func relayout(t *testing.T, r *file.Reader, root *schema.GroupNode, opts ...file.WriteOption) []byte {
 	t.Helper()
 	var out bytes.Buffer
-	w := file.NewParquetWriter(&out, root)
+	w := file.NewParquetWriter(&out, root, opts...)
 	for g := range r.NumRowGroups() {
 		rg := r.RowGroup(g)
 		rgw := w.AppendRowGroup()
@@ -252,6 +254,12 @@ func relayout(t *testing.T, r *file.Reader, root *schema.GroupNode) []byte {
 				copyLevels[int32](t, cr, cw.(*file.Int32ColumnChunkWriter))
 			case *file.ByteArrayColumnChunkReader:
 				copyLevels[arrowpq.ByteArray](t, cr, cw.(*file.ByteArrayColumnChunkWriter))
+			case *file.BooleanColumnChunkReader:
+				copyLevels[bool](t, cr, cw.(*file.BooleanColumnChunkWriter))
+			case *file.Float64ColumnChunkReader:
+				copyLevels[float64](t, cr, cw.(*file.Float64ColumnChunkWriter))
+			case *file.Float32ColumnChunkReader:
+				copyLevels[float32](t, cr, cw.(*file.Float32ColumnChunkWriter))
 			default:
 				t.Fatalf("leaf %d: no copy of a %T", c, cr)
 			}

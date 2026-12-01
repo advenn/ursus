@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -476,6 +477,23 @@ func ParquetFieldIDs(ctx context.Context, path string) ([]ParquetFieldID, error)
 // 0.9.0.
 func WithParquetFieldIDs(ids ...ParquetFieldID) ParquetWriteOption {
 	return func(o *parquet.WriteOptions) { o.FieldIDs = append(o.FieldIDs, ids...) }
+}
+
+// WithParquetMap writes the column or nested field path names, a List of Structs of
+// the fields key and value, as a Parquet MAP of those keys and values, the annotation
+// Apache Iceberg, Spark and Hive write a map as and read one by. Without it the List
+// is written as a list of structs, as Polars writes it. Either file reads back as the
+// List it was: ursus reads a MAP as a List of Structs of its key and value, as Polars
+// does.
+//
+// The path is a column's name, then a Struct field's name or "element" for a List's
+// element, as a ParquetFieldID's path; each call names one. A path the frame does not
+// have, one of another type, one whose key is nested, and a path given twice, are
+// refused before the query runs. A null entry or a null key, which a MAP cannot hold,
+// is refused as it is written. New in 0.9.0.
+func WithParquetMap(path ...string) ParquetWriteOption {
+	path = slices.Clone(path)
+	return func(o *parquet.WriteOptions) { o.Maps = append(o.Maps, path) }
 }
 
 // ParquetMetadata is a Parquet file's key-value metadata, read from its footer; no
