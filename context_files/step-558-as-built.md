@@ -90,9 +90,15 @@ The table is also used with no rows, and with every value null. The file sets:
 
 ursus reads each file whole and in batches of 1 and 7 rows. Each must equal Polars
 2.1.0's reading of it, with every map in Polars' answer turned into the List of
-Structs it holds (`as_lists`). `feature-gaps.md` (step 487) records that Polars 2.x
-reads a map as its own Map type, where the scope had said Polars answers a List of
-Structs. The case `pyarrow_a`'s note records which type Polars gave.
+Structs it holds (`as_lists`).
+
+**A departure from the scope:** it says the List of Structs "is Polars' answer too".
+It is not. Polars 2.1.0 reads a MAP as its own Map type: the case `pyarrow_a`'s note
+records `Map(String, Int64)` for the column `ms`. `feature-gaps.md` already had it
+right (step 487), among the answers where ursus keeps 1.44.1's. ursus has no Map
+type, and adding one is not this theme (scope §5). So the answer is Polars' reading,
+each Map taken as the List of Structs of its key and value that it holds: the same
+offsets, entries and nulls under another type's name.
 
 `roundtrip_*` writes each table's frame with `WithParquetMap` for every map's path (the
 param `maps`), requires each path to be a MAP in the file (`mapsAreMaps`), and reads it

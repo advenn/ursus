@@ -12,10 +12,10 @@ param parquet_b64 is a file's bytes, written here from a generated table:
     use_compliant_nested_type off, a list's element named "item"; pyarrow_required,
     every map, value, list and element non-nullable, which the levels then do not
     count. Each answer is Polars' read_parquet of the bytes, each map in it the List
-    of Structs of its key and value: Polars 2.x has a Map type, where ursus reads a
-    map as the List of Structs it is (context_files/feature-gaps.md, "Where ursus
-    answers as 1.44.1 and 2.0 does not"). pyarrow_a's note records the type Polars
-    reads a map as.
+    of Structs of its key and value: Polars 2.1.0 reads a map as its Map type,
+    Map(String, Int64), where ursus reads it as the List of Structs it holds
+    (context_files/feature-gaps.md, "Where ursus answers as 1.44.1 and 2.0 does
+    not"). pyarrow_a's note records the type Polars reads a map as.
 
 The table a holds maps of each kind of key a map holds (a string, an integer, a
 date) and of value (numbers, text, bytes, a timestamp, a list, a struct, an Array, a
