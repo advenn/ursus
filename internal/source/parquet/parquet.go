@@ -50,10 +50,17 @@ type Evolution struct {
 	IgnoreExtra   bool
 	UpcastInts    bool
 	UpcastFloats  bool
+
+	// ByFieldID, where set, names a file's top-level columns by their field IDs, as
+	// Apache Iceberg matches a table's columns to its files' (step 564): a column
+	// whose ID it holds is read under that name, whatever the file calls it; one whose
+	// ID it lacks, a column the table has dropped, is named apart (droppedName), never
+	// as a column of the table; a column of no ID keeps its name.
+	ByFieldID map[int32]string
 }
 
 func (e Evolution) set() bool {
-	return e.Schema != nil || e.InsertMissing || e.IgnoreExtra || e.UpcastInts || e.UpcastFloats
+	return e.Schema != nil || e.InsertMissing || e.IgnoreExtra || e.UpcastInts || e.UpcastFloats || e.ByFieldID != nil
 }
 
 // upcasts reports whether a column of from is read as to: an integer to one that holds

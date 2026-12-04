@@ -138,7 +138,7 @@ func (s *Source) readSchemas(ctx context.Context) (*dtype.Schema, map[int]error,
 			return nil, nil, err
 		}
 		rows += r.NumRows()
-		fs, _, un, err := fileSchema(r.MetaData())
+		fs, _, un, err := fileSchema(r.MetaData(), s.opts.Evolve.ByFieldID)
 		closer()
 		if err != nil {
 			return nil, nil, uerr.Annotate(err, "scan_parquet", s.partName(k))
@@ -446,7 +446,7 @@ type fileLayout struct {
 // refused if it now allows nulls in a column the plan treats as non-null, because
 // the engine would be handed nulls it has promised cannot occur.
 func (s *Source) layoutFor(full *dtype.Schema, md *metadata.FileMetaData, k int) (fileLayout, error) {
-	fs, leaves, un, err := fileSchema(md)
+	fs, leaves, un, err := fileSchema(md, s.opts.Evolve.ByFieldID)
 	if err != nil {
 		return fileLayout{}, uerr.Annotate(err, "scan_parquet", s.partName(k))
 	}
@@ -654,7 +654,13 @@ func checkChunks(md *metadata.FileMetaData) error {
 	return nil
 }
 
-// fileSchema maps a Parquet schema to an ursus one, per TOP-LEVEL FIELD.
+// droppedName is the name a file's column of field ID id is read under where the
+// table names no column so (Evolution.ByFieldID): a name no table column has, which
+// IgnoreExtra passes over.
+func droppedName(id int32) string { return "\x00dropped field " + strconv.Itoa(int(id)) }
+
+// fileSchema maps a Parquet schema to an ursus one, per TOP-LEVEL FIELD, its columns
+// named by field ID where byID is set (Evolution.ByFieldID).
 //
 // It also returns, per field, the leaf column index to read it from, and for the
 // fields that cannot be read, the error saying why.
@@ -676,7 +682,7 @@ func checkChunks(md *metadata.FileMetaData) error {
 // it fails in Open with the message it always produced. Nothing is dropped
 // silently; a file with twenty flat columns and one struct is simply no longer
 // unopenable, which it was.
-func fileSchema(md *metadata.FileMetaData) (*dtype.Schema, fileLeaves, map[int]error, error) {
+func fileSchema(md *metadata.FileMetaData, byID map[int32]string) (*dtype.Schema, fileLeaves, map[int]error, error) {
 	sc := md.Schema
 	root := sc.Root()
 	n := root.NumFields()
@@ -696,10 +702,18 @@ func fileSchema(md *metadata.FileMetaData) (*dtype.Schema, fileLeaves, map[int]e
 			}
 			unread[i] = err
 		}
+		name := f.Name()
+		if id := f.FieldID(); byID != nil && id >= 0 {
+			if n, ok := byID[id]; ok {
+				name = n
+			} else {
+				name = droppedName(id)
+			}
+		}
 		// A repeated field is a list, never null (step 556): only an optional one
 		// holds a null.
 		fields[i] = dtype.Field{
-			Name:     f.Name(),
+			Name:     name,
 			Type:     dt,
 			Nullable: f.RepetitionType() == parquet.Repetitions.Optional,
 		}
