@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	arrowpq "github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/schema"
 
 	"github.com/advenn/ursus"
@@ -115,6 +116,34 @@ func pruneNestedFixture(t *testing.T) string {
 			{vals: []int64{}, defs: []int16{1, 1}, reps: []int16{0, 0}},
 			{vals: []int64{24, 25}, defs: []int16{1, 1}},
 		})
+}
+
+// pruneDecimalFixture is three row groups of two rows of decimals stored as
+// integers, as Spark, DuckDB and Apache Iceberg's writers store a DECIMAL of up to 18
+// digits: an INT64 DECIMAL(10, 2) and an INT32 DECIMAL(7, 3). Their statistics are the
+// unscaled integers, 500 for 5.00, and an integer literal compared with them raw
+// ruled out the group that holds it (step 560).
+//
+//	g0  d64 1.00, 2.50    d32 1.500, 2.000
+//	g1  d64 5.00, 7.00    d32 5.000, -1.000
+//	g2  d64 -3.00, 0.00   d32 0.000, 9.999
+func pruneDecimalFixture(t *testing.T) string {
+	t.Helper()
+	dec := func(name string, prec, scale int32, pt arrowpq.Type) schema.Node {
+		n, err := schema.NewPrimitiveNodeLogical(name, opt, schema.NewDecimalLogicalType(prec, scale), pt, -1, -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	fields := schema.FieldList{dec("d64", 10, 2, arrowpq.Types.Int64), dec("d32", 7, 3, arrowpq.Types.Int32)}
+	group := func(d64 []int64, d32 []int32) []rawCol {
+		return []rawCol{{vals: d64, defs: []int16{1, 1}}, {vals: d32, defs: []int16{1, 1}}}
+	}
+	return writeRaw(t, t.TempDir(), "decimal.parquet", fields,
+		group([]int64{100, 250}, []int32{1500, 2000}),
+		group([]int64{500, 700}, []int32{5000, -1000}),
+		group([]int64{-300, 0}, []int32{0, 9999}))
 }
 
 // prunePred is one generated predicate, and what it is expected to reach.
@@ -283,7 +312,7 @@ func distinctStrings(t *testing.T, df *ursus.DataFrame, col string) []any {
 
 // generatePrunePreds reads each fixture once, unpruned, and derives the predicates
 // from what is in it.
-func generatePrunePreds(t *testing.T, flat, nested string) map[string][]prunePred {
+func generatePrunePreds(t *testing.T, flat, nested, decimal string) map[string][]prunePred {
 	t.Helper()
 	read := func(p string) *ursus.DataFrame {
 		df, err := ursus.ScanParquet(p, ursus.WithPruning(false)).Collect(t.Context())
@@ -326,7 +355,21 @@ func generatePrunePreds(t *testing.T, flat, nested string) map[string][]prunePre
 			prunePred{name: "nested: " + col + " is_not_null", pred: c(col).IsNotNull(),
 				class: classifyPrune("nested", col, "is_not_null")})
 	}
-	return map[string][]prunePred{flat: fp, nested: np}
+	// Decimals, against integers on and between their values, scaled and unscaled,
+	// and floats: no comparison may lose a row to the unscaled statistics.
+	var dp []prunePred
+	decLits := []any{}
+	for _, v := range []int64{-4, -3, -1, 0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 100, 250, 500, 1500, 5000, 9999} {
+		decLits = append(decLits, v)
+	}
+	decLits = append(decLits, 2.5, 1.5, 9.999, -1.0)
+	for _, col := range []string{"d64", "d32"} {
+		dp = append(dp, comparisons("decimal", col, "", decLits)...)
+		dp = append(dp,
+			prunePred{name: "decimal: " + col + " is_null", pred: c(col).IsNull(), skips: "is_null"},
+			prunePred{name: "decimal: " + col + " is_not_null", pred: c(col).IsNotNull()})
+	}
+	return map[string][]prunePred{flat: fp, nested: np, decimal: dp}
 }
 
 // knownPruningMismatches counts, per defect, the generated predicates pruning
@@ -338,12 +381,12 @@ var knownPruningMismatches = map[string]knownMismatch{
 
 func TestParquetPruningAgreesWithoutIt(t *testing.T) {
 	start := time.Now()
-	flat, nested := pruneFlatFixture(t), pruneNestedFixture(t)
+	flat, nested, decimal := pruneFlatFixture(t), pruneNestedFixture(t), pruneDecimalFixture(t)
 	skipped := map[string]int{}
 	var ms []mismatch
 	queries := 0
 
-	for path, preds := range generatePrunePreds(t, flat, nested) {
+	for path, preds := range generatePrunePreds(t, flat, nested, decimal) {
 		// The unpruned side is one full read, filtered in memory per predicate: it
 		// shares no Parquet read path with the pruned side, so it is the stronger
 		// oracle as well as the cheaper one.

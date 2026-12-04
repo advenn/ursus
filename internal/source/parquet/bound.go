@@ -54,6 +54,16 @@ func (a bound) cmp(b bound) int {
 
 // statBounds extracts (min, max) from a statistics block.
 //
+// # Decimals are refused, not compared raw
+//
+// A DECIMAL of up to 18 digits is stored in an INT32 or an INT64, as Spark, DuckDB and
+// Apache Iceberg's writers store one, and its statistics are its unscaled integers:
+// 5.00 in a DECIMAL(10, 2) is 500. `d == 5` compares 5.00 with 5, the two meeting at
+// a Decimal, and is true; the bounds read as Int32Statistics were [500, 700], 5 was
+// outside them, and the group holding 5.00 was skipped (step 560). The literal is not
+// scaled to them here: a decimal column has no bounds, as an unsigned one has none.
+// A DECIMAL in a FIXED_LEN_BYTE_ARRAY never had any (the default arm below).
+//
 // # Unsigned columns are refused, not reinterpreted
 //
 // Parquet stores a UINT_64 in an INT64, and arrow-go hands back Min and Max as
@@ -62,7 +72,7 @@ func (a bound) cmp(b bound) int {
 // [2^63, 2^63+10] look like [-2^63, -2^63+10], which prunes groups that match.
 // Returning "no bounds" costs a read; guessing costs data.
 func statBounds(st metadata.TypedStatistics) (lo, hi bound, ok bool) {
-	if isUnsigned(st.Descr()) {
+	if isUnsigned(st.Descr()) || isDecimal(st.Descr()) {
 		return bound{}, bound{}, false
 	}
 
@@ -103,6 +113,18 @@ func statBounds(st metadata.TypedStatistics) (lo, hi bound, ok bool) {
 		// others have no useful literal to compare against yet.
 		return bound{}, bound{}, false
 	}
+}
+
+// isDecimal reports whether c holds a DECIMAL, by its logical type or, in a file
+// older writers wrote, its converted type alone.
+func isDecimal(c *schema.Column) bool {
+	if c == nil {
+		return false
+	}
+	if _, ok := c.LogicalType().(schema.DecimalLogicalType); ok {
+		return true
+	}
+	return c.ConvertedType() == schema.ConvertedTypes.Decimal
 }
 
 func isUnsigned(c *schema.Column) bool {
