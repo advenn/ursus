@@ -1835,6 +1835,13 @@ memory limit to nine tenths of it, process-wide (<code>SetProcessMemoryLimit</co
 that sets <code>GOMEMLIMIT</code>, or calls <code>ursus.LeaveProcessMemoryLimit()</code> before its first
 query, keeps its own; an engine given <code>WithEngineMemoryLimit</code> leaves the runtime's
 limit alone.</p>
+<p>A service that scans the same Parquet files query after query can give its engine a
+footer cache, <code>WithEngineFooterCache(64 &lt;&lt; 20)</code>: each file's footer is then read,
+checked and decoded once, not twice a query, as long as the file is unchanged. A file
+read by path is known by its absolute path, size and modification time; one read
+through <code>ScanParquetFrom</code> by its <code>ParquetFile.Key</code>, which names its bytes, as an
+object store's key and version do. <code>Engine.Stats()</code> counts the cache's hits and
+misses. Off by default.</p>
 
 
 
