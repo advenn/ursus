@@ -334,7 +334,8 @@ func (r *reader) shouldSkip(rg *metadata.RowGroupMetaData) (bool, error) {
 }
 
 // shouldSkipIn asks the pruner whether row group rg of file pf, laid out as lay, can
-// be ruled out: by its statistics, and by its bloom filters (step 559).
+// be ruled out: by its statistics, its bloom filters (step 559) and its column
+// indexes (step 561).
 func shouldSkipIn(src *Source, full *dtype.Schema, lay fileLayout, preds []expr.Node,
 	rg *metadata.RowGroupMetaData, pf *file.Reader) (bool, error) {
 	if !src.opts.Prune || len(preds) == 0 {
@@ -348,7 +349,8 @@ func shouldSkipIn(src *Source, full *dtype.Schema, lay fileLayout, preds []expr.
 		}
 		return lay.leaves[i][0], true
 	}
-	return canSkipRowGroup(rg, leafOf, preds, lay.fullStats, blooms(pf, rg, full, lay))
+	return canSkipRowGroup(rg, leafOf, preds, lay.fullStats,
+		groupChecks{bloom: blooms(pf, rg, full, lay), pages: pageIndexes(pf, rg, lay.fullStats)})
 }
 
 func (r *reader) Next(ctx context.Context) (_ *data.Batch, err error) {

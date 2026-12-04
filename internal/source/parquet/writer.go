@@ -48,6 +48,11 @@ type WriteOptions struct {
 	// Maps are the paths of the Lists written as a MAP, as a field ID's path names a
 	// column or a nested field (step 558).
 	Maps [][]string
+
+	// PageIndex writes a column index and an offset index of every column chunk
+	// (step 561); PageSize, where set, is the bytes a data page closes past.
+	PageIndex bool
+	PageSize  *int
 }
 
 // DefaultWriteOptions returns Snappy, 128k-row groups, statistics on.
