@@ -82,4 +82,11 @@ guide documents the cache without recommending it.
   cache (CI's race job runs it). A cache of one byte keeps nothing. Both answer as
   without a cache.
 
+**Step 561's differential, cut.** CI's race job ran the root package for 21 minutes
+at step 560, 32 at 561, and past its 40-minute timeout on this step's first run, in a
+test of neither step. Step 561's page index differential ran some 1,300 scans of
+24,576 rows each. Its row groups are now 4096 rows, still four pages each, and its
+held keys are compared every way in the middle group and by equality in the others.
+Every gap key, is_in and pair still runs in every group, about a seventh of the work.
+
 Nothing ran on the laptop; CI runs it all.

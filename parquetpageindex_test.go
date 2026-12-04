@@ -21,7 +21,7 @@ import (
 	"github.com/advenn/ursus/ursustest"
 )
 
-const pageGroups, pageRows = 3, 8192
+const pageGroups, pageRows = 3, 4096
 
 // pageKey is row j of group g's key: the group's first half ascending from g·10^7,
 // its second half from g·10^7 + 5·10^6. Its statistics span both halves and the gap
@@ -67,7 +67,8 @@ func pageOptions(index bool) []ursus.ParquetSinkOption {
 }
 
 // pagePreds are, for each column and group, comparisons at keys in the gap no page
-// holds, at keys held, at a page's first and last, and at the halves' ends; and
+// holds, and at keys held, at a page's first and last, and at the halves' ends, every
+// comparison in the middle group and equality in the others; and
 // is_in of keys in the gap, and of one there and one held.
 func pagePreds() []prunePred {
 	c := ursus.Col
@@ -95,9 +96,14 @@ func pagePreds() []prunePred {
 					prunePred{name: fmt.Sprintf("%s > gap %d", col.name, k), pred: c(col.name).Gt(col.lit(k))})
 			}
 			for _, k := range held {
+				// Every comparison in the middle group, equality in the others: the
+				// differential ran some 1,300 scans, and past the race job's 40
+				// minutes (step 562).
 				for _, op := range cmpOps {
-					out = append(out, prunePred{name: fmt.Sprintf("%s %s %d", col.name, op.name, k),
-						pred: op.of(c(col.name), col.lit(k))})
+					if g == 1 || op.name == "==" {
+						out = append(out, prunePred{name: fmt.Sprintf("%s %s %d", col.name, op.name, k),
+							pred: op.of(c(col.name), col.lit(k))})
+					}
 				}
 			}
 			out = append(out, prunePred{name: fmt.Sprintf("%s flipped, gap of group %d", col.name, g),
