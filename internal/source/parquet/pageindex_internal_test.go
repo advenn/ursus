@@ -27,13 +27,13 @@ import (
 var indexTypes = []dtype.DataType{dtype.Int64, dtype.Int32, dtype.Uint32, dtype.Float64, dtype.Float32,
 	dtype.String, dtype.Binary, dtype.Bool}
 
-// indexColumn is rows values of type dt drawn from rng, one in nine null and, where
+// pageColumn is rows values of type dt drawn from rng, one in nine null and, where
 // nullRun, the last 1028 rows null too: a page of nulls alone. A page closes once its
 // values pass the page size, checked every 1024 rows, so nulls amid values join the
 // next page; at the chunk's end they are its last page. Floats
 // hold NaN, ±0 and ±Inf among them, strings now and then one of 5000 bytes, whose
 // page maximum a writer drops.
-func indexColumn(name string, dt dtype.DataType, rows int, nullRun bool, rng *rand.Rand) *data.Column {
+func pageColumn(name string, dt dtype.DataType, rows int, nullRun bool, rng *rand.Rand) *data.Column {
 	valid := bitmap.NewBuilder(rows)
 	for j := range rows {
 		valid.Append(rng.IntN(9) != 0 && !(nullRun && j >= rows-1028))
@@ -124,7 +124,7 @@ func indexFile(t testing.TB, seed uint64, groups, rows int) []byte {
 	for g := range groups {
 		cols := make([]*data.Column, len(indexTypes))
 		for i, dt := range indexTypes {
-			cols[i] = indexColumn(fields[i].Name, dt, rows, g == 1, rng)
+			cols[i] = pageColumn(fields[i].Name, dt, rows, g == 1, rng)
 		}
 		b, err := data.NewBatch(s, cols)
 		if err != nil {
