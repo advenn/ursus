@@ -150,39 +150,43 @@ func TestEmittedTestCompiles(t *testing.T) {
 	}
 }
 
-// tempModule is a directory holding a module that requires this checkout's ursus,
-// through a replace, and arrow-go at the qcheck module's version, with the qcheck
-// module's go.sum: go vet then needs no network.
+// tempModule is a directory holding a module that requires what the qcheck module
+// requires, this checkout's ursus through a replace, with the qcheck module's go.sum:
+// go vet then needs no network.
 func tempModule(t *testing.T) string {
 	t.Helper()
 	qcheck, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
 	}
-	goVersion, arrowVersion := "", ""
-	f, err := os.Open(filepath.Join(qcheck, "go.mod"))
+	// qcheck's own go.mod, renamed and its replace made absolute: its requirements are
+	// tidy, so the module graph is the one already in the module cache, and the vet,
+	// with GOPROXY=off, looks up no go.mod outside it. A go.mod of ursus and arrow-go
+	// alone made Go build the graph anew, down to a test dependency of a dependency
+	// (hamba/avro's go-spew, step 564) no build had downloaded.
+	b, err := os.ReadFile(filepath.Join(qcheck, "go.mod"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
+	var mod strings.Builder
+	named, replaced := false, false
+	sc := bufio.NewScanner(strings.NewReader(string(b)))
 	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
+		line := sc.Text()
+		fields := strings.Fields(line)
 		switch {
-		case len(fields) == 2 && fields[0] == "go":
-			goVersion = fields[1]
-		case len(fields) >= 2 && fields[0] == "github.com/apache/arrow-go/v18":
-			arrowVersion = fields[1]
+		case len(fields) == 2 && fields[0] == "module":
+			line, named = "module qcheckemitted", true
+		case len(fields) == 4 && fields[0] == "replace" && fields[1] == "github.com/advenn/ursus" && fields[2] == "=>":
+			line, replaced = "replace github.com/advenn/ursus => "+filepath.Dir(qcheck), true
 		}
+		mod.WriteString(line + "\n")
 	}
-	if goVersion == "" || arrowVersion == "" {
-		t.Fatalf("qcheck's go.mod names no go version or arrow-go: %q %q", goVersion, arrowVersion)
+	if !named || !replaced {
+		t.Fatalf("qcheck's go.mod has no module line or no replace of ursus:\n%s", b)
 	}
 	dir := t.TempDir()
-	mod := "module qcheckemitted\n\ngo " + goVersion + "\n\nrequire (\n\tgithub.com/advenn/ursus v0.0.0\n" +
-		"\tgithub.com/apache/arrow-go/v18 " + arrowVersion + "\n)\n\nreplace github.com/advenn/ursus => " +
-		filepath.Dir(qcheck) + "\n"
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(mod), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(mod.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	sum, err := os.ReadFile(filepath.Join(qcheck, "go.sum"))
