@@ -257,6 +257,12 @@ type ParquetFile struct {
 	// network may keep it for its reads. If the reader is also an io.Closer, ursus
 	// closes it when it is done with it.
 	Open func(ctx context.Context) (r io.ReaderAt, size int64, err error)
+
+	// Key, where not empty, names the bytes Open returns, for an engine's footer
+	// cache (WithEngineFooterCache): every Open of a file of one Key must return the
+	// same bytes, as an object store's key and version, or ETag, name them. Empty,
+	// the file's footer is not kept. New in 0.9.0.
+	Key string
 }
 
 // ScanParquetFrom reads Parquet files the caller opens, as one frame in the order
@@ -293,7 +299,7 @@ func scanParquetFrom(files []ParquetFile, root string, opts []ParquetOption) *La
 			return &LazyFrame{err: uerr.New(uerr.KindValue, "scan_parquet",
 				"%s has no Open function", names[i])}
 		}
-		opens[i] = readerAtOpener(f.Open)
+		opens[i] = readerAtOpener(f.Open, f.Key)
 	}
 	desc := names[0]
 	if len(names) > 1 {
@@ -306,9 +312,18 @@ func scanParquetFrom(files []ParquetFile, root string, opts []ParquetOption) *La
 	return scan(parquet.NewNamed(opens, names, desc, o))
 }
 
+// keyedSection is a file's section reader and the Key its ParquetFile gives, which
+// names its bytes for the footer cache (parquet.KeyedReader).
+type keyedSection struct {
+	*io.SectionReader
+	key string
+}
+
+func (k keyedSection) FooterKey() string { return k.key }
+
 // readerAtOpener adapts a ParquetFile's Open to the reader's Opener: a section of
 // the given size is what the footer is found at the end of.
-func readerAtOpener(open func(context.Context) (io.ReaderAt, int64, error)) parquet.Opener {
+func readerAtOpener(open func(context.Context) (io.ReaderAt, int64, error), key string) parquet.Opener {
 	return func(ctx context.Context) (arrowpq.ReaderAtSeeker, io.Closer, error) {
 		r, size, err := open(ctx)
 		if err != nil {
@@ -320,6 +335,9 @@ func readerAtOpener(open func(context.Context) (io.ReaderAt, int64, error)) parq
 				c.Close()
 			}
 			return nil, nil, fmt.Errorf("Open returned a nil reader or a negative size (%d)", size)
+		}
+		if key != "" {
+			return keyedSection{io.NewSectionReader(r, 0, size), key}, c, nil
 		}
 		return io.NewSectionReader(r, 0, size), c, nil
 	}

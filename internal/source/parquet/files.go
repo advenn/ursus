@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -508,6 +509,36 @@ func (s *Source) openFile(ctx context.Context, i int, mem memory.Allocator) (_ *
 			err = corrupt(v, s.partName(i))
 		}
 	}()
+	// A footer the engine's cache keeps (step 562) was walked and checked as it was
+	// first read: the file reader reads none of it. The pages' checks are this open's.
+	cache := footerCacheFrom(ctx)
+	key := ""
+	if cache != nil {
+		key = footerKey(ra)
+	}
+	if key != "" {
+		if md := cache.get(key); md != nil {
+			props := readProps(mem)
+			m := &measured{ReaderAtSeeker: ra, from: math.MaxInt64}
+			r, err := file.NewParquetReader(m, file.WithReadProps(props), file.WithMetadata(md))
+			if err != nil {
+				if closer != nil {
+					closer.Close()
+				}
+				return nil, nil, uerr.Wrap(err, uerr.KindIO, "scan_parquet",
+					"reading the footer of %s", s.partName(i))
+			}
+			boundPages(props, md)
+			m.watchChunks(md)
+			r.GetBloomFilterReader() // as below: made before r is shared
+			return r, func() {
+				r.Close()
+				if closer != nil {
+					closer.Close()
+				}
+			}, nil
+		}
+	}
 	// The footer is walked before the file reader reads it: its schema's depth (step
 	// 423), its lists' counts (step 521) and its schema's children (step 533) are
 	// checked against its bytes first.
@@ -536,6 +567,9 @@ func (s *Source) openFile(ctx context.Context, i int, mem memory.Allocator) (_ *
 		// bloom.go reads filters from, the first time it is asked. Asked here, before
 		// any other goroutine shares r, so no later call writes it (step 559).
 		r.GetBloomFilterReader()
+		if key != "" {
+			cache.put(key, r.MetaData(), int64(r.MetaData().Size()))
+		}
 	}
 	if err != nil {
 		if closer != nil {

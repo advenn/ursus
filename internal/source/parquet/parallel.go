@@ -56,6 +56,7 @@ import (
 // groups the query never wants — Open returns the serial reader.
 type parallelReader struct {
 	src       *Source
+	footers   *FooterCache // the engine's, for each file this opens (step 562)
 	full      *dtype.Schema
 	out       *dtype.Schema
 	cols      []colPlan
@@ -211,7 +212,7 @@ func (r *parallelReader) openFirst(ctx context.Context) error {
 func (r *parallelReader) openFile(ctx context.Context) error {
 	name := r.src.partName(r.fileIdx)
 	mem := r.pages.alloc()
-	pf, closeFn, err := r.src.openFile(ctx, r.fileIdx, mem)
+	pf, closeFn, err := r.src.openFile(WithFooterCache(ctx, r.footers), r.fileIdx, mem)
 	if err != nil {
 		return err
 	}

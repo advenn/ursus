@@ -117,3 +117,11 @@ memory limit to nine tenths of it, process-wide (`SetProcessMemoryLimit`). A ser
 that sets `GOMEMLIMIT`, or calls `ursus.LeaveProcessMemoryLimit()` before its first
 query, keeps its own; an engine given `WithEngineMemoryLimit` leaves the runtime's
 limit alone.
+
+A service that scans the same Parquet files query after query can give its engine a
+footer cache, `WithEngineFooterCache(64 << 20)`: each file's footer is then read,
+checked and decoded once, not twice a query, as long as the file is unchanged. A file
+read by path is known by its absolute path, size and modification time; one read
+through `ScanParquetFrom` by its `ParquetFile.Key`, which names its bytes, as an
+object store's key and version do. `Engine.Stats()` counts the cache's hits and
+misses. Off by default.
