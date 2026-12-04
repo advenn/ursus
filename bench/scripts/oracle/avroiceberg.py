@@ -28,9 +28,9 @@ import pyarrow as pa
 
 from . import Case
 
-# The versions the group is recorded under; None until the first recording names them.
-FASTAVRO: str | None = None
-PYICEBERG: str | None = None
+# The versions the group is recorded under.
+FASTAVRO = "1.14.0"
+PYICEBERG = "0.12.0"
 
 
 def polars_type(s) -> pl.DataType:
