@@ -81,8 +81,8 @@ at least one page, and bounds inside the bytes. Its seeds are indexes ursus's wr
 wrote.
 
 **`TestParquetPageIndexPruningAgreesWithoutIt`** is a differential:
-- three row groups of 8192 keys in two runs, 0 to 4095 and 5,000,000 to 5,004,095 past
-  each group's base;
+- three row groups of 4096 keys in two runs, 0 to 2047 and 5,000,000 to 5,002,047 past
+  each group's base (8192 until step 562 cut the test to fit CI's race job);
 - the keys as an Int64, an Int32, a Float64 and a zero-padded String;
 - equalities in the gap and at held keys, at a page's edges and the runs' ends, every
   ordering at held keys, orderings at gap keys, is_in of gap keys and of a gap key

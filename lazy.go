@@ -13,6 +13,7 @@ import (
 	"github.com/advenn/ursus/internal/expr"
 	"github.com/advenn/ursus/internal/physical"
 	"github.com/advenn/ursus/internal/plan"
+	"github.com/advenn/ursus/internal/source/parquet"
 	"github.com/advenn/ursus/internal/uerr"
 )
 
@@ -738,6 +739,11 @@ func optimizer() *plan.Optimizer {
 func (lf *LazyFrame) compile(ctx context.Context, cfg collectCfg) (physical.Operator, error) {
 	if lf.err != nil {
 		return nil, lf.err
+	}
+	// The engine's footer cache reaches the Parquet files the query plans and opens
+	// (step 562): a scan's readers keep it from the context they are opened with.
+	if cfg.work != nil && cfg.work.e != nil {
+		ctx = parquet.WithFooterCache(ctx, cfg.work.e.footers)
 	}
 	node := plan.MarkShared(lf.node, cfg.flags.ShareSubplans)
 	resolved, err := plan.Resolve(ctx, node)

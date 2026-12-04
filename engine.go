@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/advenn/ursus/internal/execopt"
+	"github.com/advenn/ursus/internal/source/parquet"
 )
 
 // Engine is what the queries run on it share: one memory budget, the directory they
@@ -68,6 +69,8 @@ type Engine struct {
 	parallel atomic.Int64
 
 	hook func(context.Context, QueryStats) // WithEngineQueryHook's, nil for none
+
+	footers *parquet.FooterCache // WithEngineFooterCache's, nil for none
 }
 
 // EngineOption configures NewEngine.
@@ -79,6 +82,7 @@ type engineCfg struct {
 	spillDir string
 	threads  int
 	hook     func(context.Context, QueryStats)
+	footers  int64
 }
 
 // WithEngineMemoryLimit sets the engine's budget, in bytes, which its queries share;
@@ -105,6 +109,18 @@ func WithEngineThreads(n int) EngineOption {
 	return func(c *engineCfg) { c.threads = max(n, 1) }
 }
 
+// WithEngineFooterCache keeps the Parquet footers the engine's queries read, up to
+// bytes of them as their files store them, the least recently used dropped first. A
+// service that scans the same files query after query then reads, walks and decodes
+// each file's footer once, not twice a query. A footer is kept for a file whose bytes
+// its identity names: one ScanParquet opens by path, by its absolute path, size and
+// modification time, and one ScanParquetFrom opens, by its ParquetFile's Key. A file
+// rewritten in place at the same size within the file system's time resolution is
+// not told from the old. Off by default; 0 or less keeps none. New in 0.9.0.
+func WithEngineFooterCache(bytes int64) EngineOption {
+	return func(c *engineCfg) { c.footers = bytes }
+}
+
 // NewEngine returns an engine of its own budget and threads, for the queries given it
 // with WithEngine.
 func NewEngine(opts ...EngineOption) *Engine {
@@ -117,6 +133,7 @@ func NewEngine(opts ...EngineOption) *Engine {
 	}
 	e := newEngine(c.memLimit, c.spillDir, !c.limitSet, c.threads)
 	e.hook = c.hook
+	e.footers = parquet.NewFooterCache(c.footers)
 	return e
 }
 
@@ -216,12 +233,22 @@ type EngineStats struct {
 	// Parallel is how many of its queries run on more than one thread now, a query
 	// given WithMemoryLimit too: what a query's share of Threads is divided by.
 	Parallel int
+
+	// FooterCacheHits and FooterCacheMisses count the Parquet files opened by
+	// identity (WithEngineFooterCache) whose footer the cache had and had not;
+	// FooterCacheFooters and FooterCacheBytes are what it keeps now. All 0 without
+	// a cache. New in 0.9.0.
+	FooterCacheHits, FooterCacheMisses int64
+	FooterCacheFooters                 int
+	FooterCacheBytes                   int64
 }
 
 // Stats returns what the engine's queries hold now, and have held: for a service's
 // metrics, or a test that a budget was shared.
 func (e *Engine) Stats() EngineStats {
 	s := e.pool.Stats()
+	f := e.footers.Stats()
 	return EngineStats{Held: s.Held, Peak: s.Peak, Limit: s.Limit, Running: s.Running, Spills: s.Spills,
-		Threads: e.threads, Parallel: int(e.parallel.Load())}
+		Threads: e.threads, Parallel: int(e.parallel.Load()),
+		FooterCacheHits: f.Hits, FooterCacheMisses: f.Misses, FooterCacheFooters: f.Footers, FooterCacheBytes: f.Bytes}
 }

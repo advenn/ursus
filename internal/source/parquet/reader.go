@@ -21,10 +21,11 @@ import (
 // rows and no columns, no column chunk read (step 370), a file's footer read as its
 // rows are reached.
 type rowsReader struct {
-	src  *Source
-	out  *dtype.Schema
-	size int
-	left int // rows MaxRows leaves; 0 unlimited
+	src     *Source
+	footers *FooterCache // the engine's, for each file this opens (step 562)
+	out     *dtype.Schema
+	size    int
+	left    int // rows MaxRows leaves; 0 unlimited
 	// whole: a batch is the rest of a file's rows, its consumer taking a batch of no
 	// columns at any size (source.ScanSpec.Whole, step 529).
 	whole bool
@@ -48,7 +49,7 @@ func (r *rowsReader) Next(ctx context.Context) (_ *data.Batch, err error) {
 		if r.ended || r.k >= len(r.src.opens) {
 			return nil, io.EOF
 		}
-		f, closer, err := r.src.openFile(ctx, r.k, pages)
+		f, closer, err := r.src.openFile(WithFooterCache(ctx, r.footers), r.k, pages)
 		if err != nil {
 			return nil, err
 		}
@@ -74,6 +75,7 @@ func (r *rowsReader) Next(ctx context.Context) (_ *data.Batch, err error) {
 
 type reader struct {
 	src       *Source
+	footers   *FooterCache // the engine's, for each file this opens (step 562)
 	full      *dtype.Schema
 	out       *dtype.Schema
 	cols      []colPlan // what to read, in output order
@@ -147,7 +149,7 @@ func (r *reader) openNext(ctx context.Context) error {
 				return io.EOF
 			}
 			r.name = r.src.partName(r.fileIdx)
-			pf, closeFn, err := r.src.openFile(ctx, r.fileIdx, r.pages.alloc())
+			pf, closeFn, err := r.src.openFile(WithFooterCache(ctx, r.footers), r.fileIdx, r.pages.alloc())
 			if err != nil {
 				return err
 			}

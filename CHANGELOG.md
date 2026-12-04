@@ -19,7 +19,7 @@ Step numbers below point at those records.
 
 ## Unreleased — toward v0.9.0
 
-On master after v0.8.2: steps 554 to 561 so far, the first of v0.9's Parquet half
+On master after v0.8.2: steps 554 to 562 so far, the first of v0.9's Parquet half
 ([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
 
 ### Added
@@ -95,7 +95,14 @@ On master after v0.8.2: steps 554 to 561 so far, the first of v0.9's Parquet hal
   allow it: a group of keys in two runs, a value in the gap between. A column index
   is read by ursus, its place, size and lists checked against its bytes, and its
   bounds trusted where the chunk's statistics are. Skipping pages inside a row
-  group is to come (562).
+  group is left: arrow-go's seek passes over ursus's page checks (step 562's record).
+- **A Parquet footer cache for an engine** (562): `WithEngineFooterCache(bytes)`
+  keeps the footers its queries read, decoded and checked, the least recently used
+  dropped first, so a service scanning the same files reads each footer once, not
+  twice a query. A file read by path is known by its absolute path, size and
+  modification time; `ParquetFile.Key` names a `ScanParquetFrom` file's bytes; a
+  file of neither is read as before. `EngineStats` counts the cache's hits, misses,
+  footers and bytes. Off by default.
 
 With no option, the writer writes the same file as v0.8.2.
 
