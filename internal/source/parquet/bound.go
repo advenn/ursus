@@ -3,8 +3,10 @@ package parquet
 import (
 	"bytes"
 	"cmp"
+	"encoding/binary"
 	"math"
 
+	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
 	"github.com/apache/arrow-go/v18/parquet/schema"
 
@@ -113,6 +115,56 @@ func statBounds(st metadata.TypedStatistics) (lo, hi bound, ok bool) {
 		// others have no useful literal to compare against yet.
 		return bound{}, bound{}, false
 	}
+}
+
+// pageBounds is a page's (min, max) from its column index (step 561): each the
+// PLAIN encoding of a value of the column's physical type, read by statBounds'
+// rules: no bounds for an unsigned or a decimal column, a value of the wrong width,
+// a NaN, or an empty string maximum.
+func pageBounds(min, max []byte, c *schema.Column) (lo, hi bound, ok bool) {
+	if c == nil || isUnsigned(c) || isDecimal(c) {
+		return bound{}, bound{}, false
+	}
+	switch c.PhysicalType() {
+	case parquet.Types.Int32:
+		if len(min) != 4 || len(max) != 4 {
+			return bound{}, bound{}, false
+		}
+		return bound{kind: boundInt, i: int64(int32(binary.LittleEndian.Uint32(min)))},
+			bound{kind: boundInt, i: int64(int32(binary.LittleEndian.Uint32(max)))}, true
+	case parquet.Types.Int64:
+		if len(min) != 8 || len(max) != 8 {
+			return bound{}, bound{}, false
+		}
+		return bound{kind: boundInt, i: int64(binary.LittleEndian.Uint64(min))},
+			bound{kind: boundInt, i: int64(binary.LittleEndian.Uint64(max))}, true
+	case parquet.Types.Float:
+		if len(min) != 4 || len(max) != 4 {
+			return bound{}, bound{}, false
+		}
+		lo := float64(math.Float32frombits(binary.LittleEndian.Uint32(min)))
+		hi := float64(math.Float32frombits(binary.LittleEndian.Uint32(max)))
+		if math.IsNaN(lo) || math.IsNaN(hi) {
+			return bound{}, bound{}, false
+		}
+		return bound{kind: boundFloat, f: lo}, bound{kind: boundFloat, f: hi}, true
+	case parquet.Types.Double:
+		if len(min) != 8 || len(max) != 8 {
+			return bound{}, bound{}, false
+		}
+		lo := math.Float64frombits(binary.LittleEndian.Uint64(min))
+		hi := math.Float64frombits(binary.LittleEndian.Uint64(max))
+		if math.IsNaN(lo) || math.IsNaN(hi) {
+			return bound{}, bound{}, false
+		}
+		return bound{kind: boundFloat, f: lo}, bound{kind: boundFloat, f: hi}, true
+	case parquet.Types.ByteArray:
+		if len(max) == 0 {
+			return bound{}, bound{}, false // as statBounds: an empty maximum is none
+		}
+		return bound{kind: boundBytes, b: min}, bound{kind: boundBytes, b: max}, true
+	}
+	return bound{}, bound{}, false
 }
 
 // isDecimal reports whether c holds a DECIMAL, by its logical type or, in a file

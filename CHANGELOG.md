@@ -19,7 +19,7 @@ Step numbers below point at those records.
 
 ## Unreleased — toward v0.9.0
 
-On master after v0.8.2: steps 554 to 560 so far, the first of v0.9's Parquet half
+On master after v0.8.2: steps 554 to 561 so far, the first of v0.9's Parquet half
 ([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
 
 ### Added
@@ -86,6 +86,16 @@ On master after v0.8.2: steps 554 to 560 so far, the first of v0.9's Parquet hal
   now, on those types. A filter is read with its place, size and header checked
   against the file's bytes before anything is sized by them; one that is not the
   spec's split-block, XXH64, uncompressed filter is passed over, and the group read.
+- **Parquet page indexes, written and read to skip row groups** (561):
+  `WithPageIndex(true)` writes each column chunk's column index (each data page's
+  minimum, maximum and null count) and offset index, as pyarrow's
+  `write_page_index`; `WithDataPageSize(bytes)` closes a page once its values pass
+  bytes, as Polars' `data_page_size`. A scan skips a row group none of whose pages
+  can match a comparison or an `IsIn`, where the group's own minimum and maximum
+  allow it: a group of keys in two runs, a value in the gap between. A column index
+  is read by ursus, its place, size and lists checked against its bytes, and its
+  bounds trusted where the chunk's statistics are. Skipping pages inside a row
+  group is to come (562).
 
 With no option, the writer writes the same file as v0.8.2.
 

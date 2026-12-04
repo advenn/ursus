@@ -145,6 +145,21 @@ func (o WriteOptions) props(root *schema.GroupNode) ([]parquet.WriterProperty, e
 		}
 		props = append(props, parquet.WithCompressionLevel(*o.Level))
 	}
+	if o.PageSize != nil {
+		if *o.PageSize <= 0 {
+			return nil, uerr.New(uerr.KindValue, "sink_parquet", "a data page size of %d bytes", *o.PageSize).
+				Hint("a page closes once its values pass the size; 1 MiB is the default")
+		}
+		props = append(props, parquet.WithDataPageSize(int64(*o.PageSize)))
+	}
+	if o.PageIndex {
+		if !o.Stats {
+			return nil, uerr.New(uerr.KindValue, "sink_parquet",
+				"a page index asked for with statistics off: it is each page's statistics").
+				Hint("leave WithStatistics on, or the page index off")
+		}
+		props = append(props, parquet.WithPageIndexEnabled(true))
+	}
 	if len(o.Columns) == 0 {
 		return props, nil
 	}

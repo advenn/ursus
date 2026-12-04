@@ -157,6 +157,11 @@ row group, for a false-positive rate of 1%. A scan whose filter is an equality o
 filter rules out every value asked, as a lookup of one ID among millions does, where
 the group's minimum and maximum, spanning its values' range, rule out nothing. Files
 DuckDB, Spark and pyarrow write with bloom filters are read the same way.
+`WithPageIndex(true)` writes a page index, each data page's minimum, maximum and null
+count, and `WithDataPageSize(bytes)` sets how large a page grows. A scan then skips a
+row group none of whose pages can match a comparison or an `IsIn`, where the group's
+own minimum and maximum allow one, as a group holding two runs of keys allows a key
+between them.
 
 *New in 0.6.7:* `ScanParquet(dir)` reads every file below a directory as one frame,
 as Polars' `scan_parquet` does, and reads a hive dataset's partitions: each directory

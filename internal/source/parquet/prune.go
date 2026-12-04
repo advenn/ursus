@@ -230,12 +230,19 @@ func flipped(op expr.BinaryOp) expr.BinaryOp {
 	}
 }
 
+// groupChecks are what a row group holds beside its statistics: its bloom filters
+// (step 559) and its column indexes (step 561), each nil where not asked.
+type groupChecks struct {
+	bloom bloomCheck
+	pages pageCheck
+}
+
 // canSkipRowGroup reports whether every row of the group provably fails at least
-// one conjunct. bloom asks the group's bloom filters, where it is not nil.
+// one conjunct.
 func canSkipRowGroup(rg *metadata.RowGroupMetaData, leaf leafOf, preds []expr.Node, full bool,
-	bloom bloomCheck) (bool, error) {
+	chk groupChecks) (bool, error) {
 	for _, p := range preds {
-		may, err := mayMatch(rg, leaf, p, full, bloom)
+		may, err := mayMatch(rg, leaf, p, full, chk)
 		if err != nil {
 			return false, err
 		}
@@ -249,26 +256,26 @@ func canSkipRowGroup(rg *metadata.RowGroupMetaData, leaf leafOf, preds []expr.No
 
 // mayMatch reports whether any row of the group could satisfy e. "true" means
 // maybe; only "false" is a claim, and it must be provable.
-func mayMatch(rg *metadata.RowGroupMetaData, leaf leafOf, e expr.Node, full bool, bloom bloomCheck) (bool, error) {
+func mayMatch(rg *metadata.RowGroupMetaData, leaf leafOf, e expr.Node, full bool, chk groupChecks) (bool, error) {
 	switch t := e.(type) {
 	case *expr.Binary:
 		switch t.Op {
 		case expr.OpAnd:
-			l, err := mayMatch(rg, leaf, t.L, full, bloom)
+			l, err := mayMatch(rg, leaf, t.L, full, chk)
 			if err != nil || !l {
 				return false, err
 			}
-			return mayMatch(rg, leaf, t.R, full, bloom)
+			return mayMatch(rg, leaf, t.R, full, chk)
 
 		case expr.OpOr:
-			l, err := mayMatch(rg, leaf, t.L, full, bloom)
+			l, err := mayMatch(rg, leaf, t.L, full, chk)
 			if err != nil {
 				return false, err
 			}
 			if l {
 				return true, nil
 			}
-			return mayMatch(rg, leaf, t.R, full, bloom)
+			return mayMatch(rg, leaf, t.R, full, chk)
 
 		case expr.OpEq, expr.OpNe, expr.OpLt, expr.OpLe, expr.OpGt, expr.OpGe:
 			name, lit, ok := colAndLit(t)
@@ -283,12 +290,12 @@ func mayMatch(rg *metadata.RowGroupMetaData, leaf leafOf, e expr.Node, full bool
 			if _, isCol := t.L.(*expr.Col); !isCol {
 				op = flipped(op)
 			}
-			may, err := compareToStats(rg, col, op, lit, full)
-			if err != nil || !may || op != expr.OpEq || bloom == nil {
+			may, err := mayCompare(rg, col, op, lit, full, chk)
+			if err != nil || !may || op != expr.OpEq || chk.bloom == nil {
 				return may, err
 			}
 			// Inside the statistics' range: the bloom filter may still rule it out.
-			return bloom(name, col, []*expr.Lit{lit})
+			return chk.bloom(name, col, []*expr.Lit{lit})
 		}
 
 	case *expr.Call:
@@ -304,7 +311,7 @@ func mayMatch(rg *metadata.RowGroupMetaData, leaf leafOf, e expr.Node, full bool
 		}
 		var inRange []*expr.Lit
 		for _, l := range lits {
-			may, err := compareToStats(rg, col, expr.OpEq, l, full)
+			may, err := mayCompare(rg, col, expr.OpEq, l, full, chk)
 			if err != nil {
 				return false, err
 			}
@@ -315,10 +322,10 @@ func mayMatch(rg *metadata.RowGroupMetaData, leaf leafOf, e expr.Node, full bool
 		if len(inRange) == 0 {
 			return false, nil
 		}
-		if bloom == nil {
+		if chk.bloom == nil {
 			return true, nil
 		}
-		return bloom(name, col, inRange)
+		return chk.bloom(name, col, inRange)
 
 	case *expr.Unary:
 		c, ok := t.Child.(*expr.Col)
@@ -338,6 +345,17 @@ func mayMatch(rg *metadata.RowGroupMetaData, leaf leafOf, e expr.Node, full bool
 	}
 	// An expression this pruner does not model. Read the group.
 	return true, nil
+}
+
+// mayCompare reports whether `column op lit` could hold for a row of the chunk at
+// col: by its statistics, and where they allow it, by its pages' (step 561).
+func mayCompare(rg *metadata.RowGroupMetaData, col int, op expr.BinaryOp, lit *expr.Lit, full bool,
+	chk groupChecks) (bool, error) {
+	may, err := compareToStats(rg, col, op, lit, full)
+	if err != nil || !may || chk.pages == nil {
+		return may, err
+	}
+	return chk.pages(col, op, lit)
 }
 
 // statsFor returns the statistics for a column chunk, or nil if there are none to
@@ -422,20 +440,26 @@ func compareToStats(rg *metadata.RowGroupMetaData, col int, op expr.BinaryOp, li
 	if !full && (lo.kind == boundInt || lo.kind == boundUint || lo.kind == boundFloat) {
 		return true, nil
 	}
+	return boundsAllow(lo, hi, op, lit), nil
+}
+
+// boundsAllow reports whether `column op lit` could hold for some value in [lo, hi],
+// a chunk's bounds or a page's (step 561).
+func boundsAllow(lo, hi bound, op expr.BinaryOp, lit *expr.Lit) bool {
 	// The sanity check for statistics with one bound dropped and HasMinMax still true.
 	// If min > max the pair is not a range, so it tells us nothing.
 	if lo.cmp(hi) > 0 {
-		return true, nil
+		return true
 	}
 
 	v, ok := litBound(lit, lo.kind)
 	if !ok {
-		return true, nil
+		return true
 	}
 
 	switch op {
 	case expr.OpEq:
-		return lo.cmp(v) <= 0 && v.cmp(hi) <= 0, nil
+		return lo.cmp(v) <= 0 && v.cmp(hi) <= 0
 	case expr.OpNe:
 		// Only prunable when every value is the same one the predicate excludes —
 		// which a float's statistics cannot show. Writers leave NaN out of min and
@@ -443,17 +467,17 @@ func compareToStats(rg *metadata.RowGroupMetaData, col int, op expr.BinaryOp, li
 		// still holds rows that match (audit.md §5, I3). Ne is the only arm NaN can
 		// defeat: it makes every other comparison false, so their pruning is sound.
 		if lo.kind == boundFloat {
-			return true, nil
+			return true
 		}
-		return !(lo.cmp(hi) == 0 && lo.cmp(v) == 0), nil
+		return !(lo.cmp(hi) == 0 && lo.cmp(v) == 0)
 	case expr.OpLt:
-		return lo.cmp(v) < 0, nil
+		return lo.cmp(v) < 0
 	case expr.OpLe:
-		return lo.cmp(v) <= 0, nil
+		return lo.cmp(v) <= 0
 	case expr.OpGt:
-		return hi.cmp(v) > 0, nil
+		return hi.cmp(v) > 0
 	case expr.OpGe:
-		return hi.cmp(v) >= 0, nil
+		return hi.cmp(v) >= 0
 	}
-	return true, nil
+	return true
 }

@@ -379,6 +379,24 @@ func WithStatistics(b bool) ParquetWriteOption {
 	return func(o *parquet.WriteOptions) { o.Stats = b }
 }
 
+// WithPageIndex writes a page index of every column chunk: each data page's
+// minimum, maximum and null count (its column index), and where each page lies and
+// which row it begins at (its offset index). A reader that reads them, ursus among
+// them, skips more than a row group's own minimum and maximum let it: a row group
+// none of whose pages can match. Off by default, as pyarrow's write_page_index; it
+// needs the statistics on (WithStatistics). New in 0.9.0.
+func WithPageIndex(b bool) ParquetWriteOption {
+	return func(o *parquet.WriteOptions) { o.PageIndex = b }
+}
+
+// WithDataPageSize closes a data page once its values pass bytes, as Polars'
+// data_page_size; the writer checks every 1024 values. Default 1 MiB. Smaller pages
+// let a page index rule out more, and cost more headers. A size of 0 or less is
+// refused before the query runs. New in 0.9.0.
+func WithDataPageSize(bytes int) ParquetWriteOption {
+	return func(o *parquet.WriteOptions) { o.PageSize = &bytes }
+}
+
 // WithCompressionLevel sets the level of the codec every column is written with, as
 // Polars' compression_level: gzip's 0 to 9, Brotli's 0 to 11 and Zstandard's 1 to
 // 22. A level outside its codec's, or any level for a codec that has none
