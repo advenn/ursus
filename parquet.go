@@ -429,6 +429,18 @@ func WithColumnDictionary(name string, on bool) ParquetWriteOption {
 	return columnOption(name, func(co *parquet.ColumnOptions) { co.Dictionary = &on })
 }
 
+// WithColumnBloomFilter writes a bloom filter of column name's values in each row
+// group, for a false-positive rate of fpp, between 0 and 1: 0.01 has one lookup in a
+// hundred of a value a row group lacks read the group anyway. Each filter is sized
+// to the distinct values its row group holds, up to 1 MiB. A reader that reads them,
+// ursus among them, skips the row groups whose filters rule out every value of an
+// equality or an IsIn, which a group's minimum and maximum cannot where its values
+// are spread across their range: an ID looked up among millions. A Struct's fields
+// and a List's elements are name's too. New in 0.9.0.
+func WithColumnBloomFilter(name string, fpp float64) ParquetWriteOption {
+	return columnOption(name, func(co *parquet.ColumnOptions) { co.BloomFPP = &fpp })
+}
+
 // columnOption is the option setting column name's options as set says.
 func columnOption(name string, set func(*parquet.ColumnOptions)) ParquetWriteOption {
 	return func(o *parquet.WriteOptions) {

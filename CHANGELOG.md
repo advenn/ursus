@@ -19,7 +19,7 @@ Step numbers below point at those records.
 
 ## Unreleased — toward v0.9.0
 
-On master after v0.8.2: steps 554 to 558 so far, the first of v0.9's Parquet half
+On master after v0.8.2: steps 554 to 559 so far, the first of v0.9's Parquet half
 ([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
 
 ### Added
@@ -74,6 +74,18 @@ On master after v0.8.2: steps 554 to 558 so far, the first of v0.9's Parquet hal
   is written. A MAP of keys alone is still refused by name. Files pyarrow 25.0.1
   wrote are read as Polars 2.1.0 reads them (the `parquetmap` oracle group), and on CI
   pyarrow reads ursus's maps as maps.
+
+- **Parquet bloom filters, written and read to skip row groups** (559):
+  `WithColumnBloomFilter(name, fpp)` writes a split-block bloom filter of a column's
+  values in each row group, for a false-positive rate fpp between 0 and 1, sized to
+  the values each group holds, up to 1 MiB; a Struct's fields and a List's elements
+  are the column's too. A scan skips a row group whose filter rules out every value
+  of an equality or an `IsIn` on an integer, string or binary column, which the
+  group's minimum and maximum cannot where its values spread across their range: an
+  ID looked up among millions. `IsIn` of literal values is pruned by statistics too
+  now, on those types. A filter is read with its place, size and header checked
+  against the file's bytes before anything is sized by them; one that is not the
+  spec's split-block, XXH64, uncompressed filter is passed over, and the group read.
 
 With no option, the writer writes the same file as v0.8.2.
 

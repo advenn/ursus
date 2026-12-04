@@ -114,8 +114,58 @@ func prunable(e expr.Node, s *dtype.Schema) bool {
 			c, ok := t.Child.(*expr.Col)
 			return ok && flat(s, c.Name)
 		}
+	case *expr.Call:
+		name, lits, ok := isInLits(t)
+		if !ok || !flat(s, name) || !exactMembers(s.Field(s.IndexOf(name)).Type) {
+			return false
+		}
+		for _, l := range lits {
+			if !sameTicks(s, name, l) {
+				return false
+			}
+		}
+		return true
 	}
 	return false
+}
+
+// exactMembers reports whether is_in on a column of type dt matches exactly the
+// values == matches, so a group's bounds rule out its values as they rule out an
+// equality's: integers, strings and binary. is_in decides membership by the encoding
+// group_by uses, where a NaN finds a NaN, which a float's bounds, NaN left out of
+// them, cannot show; a temporal literal carries no ticks litBound reads.
+func exactMembers(dt dtype.DataType) bool {
+	switch dt.ID() {
+	case dtype.TypeInt8, dtype.TypeInt16, dtype.TypeInt32, dtype.TypeInt64,
+		dtype.TypeUint8, dtype.TypeUint16, dtype.TypeUint32, dtype.TypeUint64,
+		dtype.TypeString, dtype.TypeCategorical, dtype.TypeBinary:
+		return true
+	}
+	return false
+}
+
+// isInLits matches `col.is_in(v1, v2, ...)` of literal values (step 559), returning
+// the column's name and the values that are not null: a null among them matches no
+// row, as is_in compares with nulls_equal=False. ok is false for any other call, for
+// a List among the values, and where every value is null.
+func isInLits(c *expr.Call) (name string, lits []*expr.Lit, ok bool) {
+	if c.Fn != expr.FnIsIn || len(c.Args) < 2 {
+		return "", nil, false
+	}
+	col, isCol := c.Args[0].(*expr.Col)
+	if !isCol {
+		return "", nil, false
+	}
+	for _, a := range c.Args[1:] {
+		l, isLit := a.(*expr.Lit)
+		if !isLit || l.DT.IsNested() {
+			return "", nil, false
+		}
+		if l.Value != nil {
+			lits = append(lits, l)
+		}
+	}
+	return col.Name, lits, len(lits) > 0
 }
 
 // sameTicks reports whether a temporal literal's ticks can be compared with the
@@ -181,10 +231,11 @@ func flipped(op expr.BinaryOp) expr.BinaryOp {
 }
 
 // canSkipRowGroup reports whether every row of the group provably fails at least
-// one conjunct.
-func canSkipRowGroup(rg *metadata.RowGroupMetaData, leaf leafOf, preds []expr.Node, full bool) (bool, error) {
+// one conjunct. bloom asks the group's bloom filters, where it is not nil.
+func canSkipRowGroup(rg *metadata.RowGroupMetaData, leaf leafOf, preds []expr.Node, full bool,
+	bloom bloomCheck) (bool, error) {
 	for _, p := range preds {
-		may, err := mayMatch(rg, leaf, p, full)
+		may, err := mayMatch(rg, leaf, p, full, bloom)
 		if err != nil {
 			return false, err
 		}
@@ -198,26 +249,26 @@ func canSkipRowGroup(rg *metadata.RowGroupMetaData, leaf leafOf, preds []expr.No
 
 // mayMatch reports whether any row of the group could satisfy e. "true" means
 // maybe; only "false" is a claim, and it must be provable.
-func mayMatch(rg *metadata.RowGroupMetaData, leaf leafOf, e expr.Node, full bool) (bool, error) {
+func mayMatch(rg *metadata.RowGroupMetaData, leaf leafOf, e expr.Node, full bool, bloom bloomCheck) (bool, error) {
 	switch t := e.(type) {
 	case *expr.Binary:
 		switch t.Op {
 		case expr.OpAnd:
-			l, err := mayMatch(rg, leaf, t.L, full)
+			l, err := mayMatch(rg, leaf, t.L, full, bloom)
 			if err != nil || !l {
 				return false, err
 			}
-			return mayMatch(rg, leaf, t.R, full)
+			return mayMatch(rg, leaf, t.R, full, bloom)
 
 		case expr.OpOr:
-			l, err := mayMatch(rg, leaf, t.L, full)
+			l, err := mayMatch(rg, leaf, t.L, full, bloom)
 			if err != nil {
 				return false, err
 			}
 			if l {
 				return true, nil
 			}
-			return mayMatch(rg, leaf, t.R, full)
+			return mayMatch(rg, leaf, t.R, full, bloom)
 
 		case expr.OpEq, expr.OpNe, expr.OpLt, expr.OpLe, expr.OpGt, expr.OpGe:
 			name, lit, ok := colAndLit(t)
@@ -232,8 +283,42 @@ func mayMatch(rg *metadata.RowGroupMetaData, leaf leafOf, e expr.Node, full bool
 			if _, isCol := t.L.(*expr.Col); !isCol {
 				op = flipped(op)
 			}
-			return compareToStats(rg, col, op, lit, full)
+			may, err := compareToStats(rg, col, op, lit, full)
+			if err != nil || !may || op != expr.OpEq || bloom == nil {
+				return may, err
+			}
+			// Inside the statistics' range: the bloom filter may still rule it out.
+			return bloom(name, col, []*expr.Lit{lit})
 		}
+
+	case *expr.Call:
+		// is_in matches where == matches one of its values (step 559): the group may
+		// hold a match where the statistics, and then the bloom filter, allow one.
+		name, lits, ok := isInLits(t)
+		if !ok {
+			return true, nil
+		}
+		col, ok := leaf(name)
+		if !ok {
+			return true, nil
+		}
+		var inRange []*expr.Lit
+		for _, l := range lits {
+			may, err := compareToStats(rg, col, expr.OpEq, l, full)
+			if err != nil {
+				return false, err
+			}
+			if may {
+				inRange = append(inRange, l)
+			}
+		}
+		if len(inRange) == 0 {
+			return false, nil
+		}
+		if bloom == nil {
+			return true, nil
+		}
+		return bloom(name, col, inRange)
 
 	case *expr.Unary:
 		c, ok := t.Child.(*expr.Col)
