@@ -7,7 +7,11 @@ several commits, a column added between them, and rows deleted. Every Avro file
 under their metadata is a case, beside files fastavro writes of the same records with
 the deflate codec and in many small blocks, as Java's Iceberg and other writers do.
 
-A case's param avro holds the file; its answer is fastavro's reading of it, the
+The files are made once: pyiceberg writes snapshot IDs, UUIDs, times and paths
+that differ from run to run, so a recording takes the files of the committed
+testdata/oracle/avroiceberg.json as they are, and only fastavro's reading of them is
+asked again. URSUS_AVRO_REGENERATE=1 makes them anew. A case's param avro holds the
+file; its answer is fastavro's reading of it, the
 records typed by the file's own Avro schema (polars_type): int Int32, long Int64,
 float Float32, double Float64, boolean, string, bytes and fixed Binary, a record a
 Struct, an array a List, a map a List of Structs of key and value (ursus has no Map
@@ -19,6 +23,8 @@ from __future__ import annotations
 
 import base64
 import io
+import json
+import os
 import pathlib
 import tempfile
 
@@ -26,7 +32,7 @@ import fastavro
 import polars as pl
 import pyarrow as pa
 
-from . import Case
+from . import ROOT, Case
 
 # The versions the group is recorded under.
 FASTAVRO = "1.14.0"
@@ -137,6 +143,16 @@ def rewritten(data: bytes, codec: str, sync_interval: int) -> bytes:
     return out.getvalue()
 
 
+def frozen() -> list[Case] | None:
+    """The cases of the committed recording, its files read again by fastavro; None
+    where there is none, or URSUS_AVRO_REGENERATE asks for new files."""
+    p = ROOT / "testdata" / "oracle" / "avroiceberg.json"
+    if os.environ.get("URSUS_AVRO_REGENERATE") or not p.exists():
+        return None
+    return [case(c["name"], base64.b64decode(c["params"]["avro_b64"]), c["note"])
+            for c in json.loads(p.read_text())["cases"]]
+
+
 def cases() -> list[Case]:
     import pyiceberg
     print(f"avroiceberg: fastavro {fastavro.__version__}, pyiceberg {pyiceberg.__version__}")
@@ -144,6 +160,8 @@ def cases() -> list[Case]:
         raise SystemExit(f"fastavro {fastavro.__version__} is installed; the group is recorded under {FASTAVRO}")
     if PYICEBERG and pyiceberg.__version__ != PYICEBERG:
         raise SystemExit(f"pyiceberg {pyiceberg.__version__} is installed; the group is recorded under {PYICEBERG}")
+    if (kept := frozen()) is not None:
+        return kept
     out: list[Case] = []
     kinds: dict[str, bytes] = {}
     for version in (1, 2):
