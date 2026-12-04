@@ -69,6 +69,10 @@ type ColumnOptions struct {
 	Level       *int
 	Encoding    Encoding // zero for none
 	Dictionary  *bool
+
+	// BloomFPP writes a split-block bloom filter of each leaf's values in each row
+	// group, for a false-positive rate of *BloomFPP, sized to the values (step 559).
+	BloomFPP *float64
 }
 
 // codecLevels is the compression levels codec c takes, as Polars'
@@ -173,6 +177,11 @@ func (o WriteOptions) props(root *schema.GroupNode) ([]parquet.WriterProperty, e
 				return nil, err
 			}
 		}
+		if co.BloomFPP != nil && !(*co.BloomFPP > 0 && *co.BloomFPP < 1) {
+			return nil, uerr.New(uerr.KindValue, "sink_parquet",
+				"column %q: a bloom filter's false-positive rate is %v, not between 0 and 1", name, *co.BloomFPP).
+				Hint("0.01, one lookup in a hundred of a value not there reading its row group, is the usual rate")
+		}
 		var enc parquet.Encoding
 		if co.Encoding != 0 {
 			e, types, ok := co.Encoding.arrow()
@@ -207,6 +216,13 @@ func (o WriteOptions) props(root *schema.GroupNode) ([]parquet.WriterProperty, e
 			}
 			if co.Dictionary != nil {
 				props = append(props, parquet.WithDictionaryFor(path, *co.Dictionary))
+			}
+			if co.BloomFPP != nil {
+				// Adaptive: sized to the distinct values each row group holds, up to
+				// arrow-go's 1 MiB, rather than 1 MiB for every chunk.
+				props = append(props, parquet.WithBloomFilterEnabledFor(path, true),
+					parquet.WithBloomFilterFPPFor(path, *co.BloomFPP),
+					parquet.WithAdaptiveBloomFilterEnabledFor(path, true))
 			}
 		}
 	}

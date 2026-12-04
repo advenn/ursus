@@ -151,6 +151,12 @@ type, and `WithParquetMap("m")` writes such a List, its fields named `key` and
 one is named by its path, `WithParquetMap("s", "m")` or `WithParquetMap("l",
 "element")`. Without it the List is written as a list of structs. A null key or entry
 cannot be written as a MAP and is refused.
+`WithColumnBloomFilter("id", 0.01)` writes a bloom filter of a column's values in each
+row group, for a false-positive rate of 1%. A scan whose filter is an equality or an
+`IsIn` on an integer, string or binary column then skips each row group whose bloom
+filter rules out every value asked, as a lookup of one ID among millions does, where
+the group's minimum and maximum, spanning its values' range, rule out nothing. Files
+DuckDB, Spark and pyarrow write with bloom filters are read the same way.
 
 *New in 0.6.7:* `ScanParquet(dir)` reads every file below a directory as one frame,
 as Polars' `scan_parquet` does, and reads a hive dataset's partitions: each directory

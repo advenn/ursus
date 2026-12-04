@@ -532,6 +532,10 @@ func (s *Source) openFile(ctx context.Context, i int, mem memory.Allocator) (_ *
 		if m, ok := ra.(*measured); ok {
 			m.watchChunks(r.MetaData())
 		}
+		// arrow-go makes its bloom filter reader, which holds the file's input that
+		// bloom.go reads filters from, the first time it is asked. Asked here, before
+		// any other goroutine shares r, so no later call writes it (step 559).
+		r.GetBloomFilterReader()
 	}
 	if err != nil {
 		if closer != nil {

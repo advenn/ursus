@@ -259,7 +259,7 @@ func (r *parallelReader) issue(ctx context.Context) (bool, error) {
 			continue
 		}
 		rgMeta := r.cur.pf.MetaData().RowGroup(r.rgIndex)
-		skip, err := shouldSkipIn(r.src, r.full, r.cur.lay, r.preds, rgMeta)
+		skip, err := shouldSkipIn(r.src, r.full, r.cur.lay, r.preds, rgMeta, r.cur.pf)
 		if err != nil {
 			return false, err
 		}

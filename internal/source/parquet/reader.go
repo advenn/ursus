@@ -330,13 +330,13 @@ func openColumnIn(full *dtype.Schema, fv fileView, rg *file.RowGroupReader,
 
 // shouldSkip asks the pruner whether this row group can be ruled out.
 func (r *reader) shouldSkip(rg *metadata.RowGroupMetaData) (bool, error) {
-	return shouldSkipIn(r.src, r.full, r.lay, r.preds, rg)
+	return shouldSkipIn(r.src, r.full, r.lay, r.preds, rg, r.pf)
 }
 
-// shouldSkipIn asks the pruner whether row group rg of a file laid out as lay can be
-// ruled out.
+// shouldSkipIn asks the pruner whether row group rg of file pf, laid out as lay, can
+// be ruled out: by its statistics, and by its bloom filters (step 559).
 func shouldSkipIn(src *Source, full *dtype.Schema, lay fileLayout, preds []expr.Node,
-	rg *metadata.RowGroupMetaData) (bool, error) {
+	rg *metadata.RowGroupMetaData, pf *file.Reader) (bool, error) {
 	if !src.opts.Prune || len(preds) == 0 {
 		return false, nil
 	}
@@ -348,7 +348,7 @@ func shouldSkipIn(src *Source, full *dtype.Schema, lay fileLayout, preds []expr.
 		}
 		return lay.leaves[i][0], true
 	}
-	return canSkipRowGroup(rg, leafOf, preds, lay.fullStats)
+	return canSkipRowGroup(rg, leafOf, preds, lay.fullStats, blooms(pf, rg, full, lay))
 }
 
 func (r *reader) Next(ctx context.Context) (_ *data.Batch, err error) {
