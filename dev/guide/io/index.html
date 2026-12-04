@@ -1920,7 +1920,12 @@ row group, for a false-positive rate of 1%. A scan whose filter is an equality o
 <code>IsIn</code> on an integer, string or binary column then skips each row group whose bloom
 filter rules out every value asked, as a lookup of one ID among millions does, where
 the group's minimum and maximum, spanning its values' range, rule out nothing. Files
-DuckDB, Spark and pyarrow write with bloom filters are read the same way.</p>
+DuckDB, Spark and pyarrow write with bloom filters are read the same way.
+<code>WithPageIndex(true)</code> writes a page index, each data page's minimum, maximum and null
+count, and <code>WithDataPageSize(bytes)</code> sets how large a page grows. A scan then skips a
+row group none of whose pages can match a comparison or an <code>IsIn</code>, where the group's
+own minimum and maximum allow one, as a group holding two runs of keys allows a key
+between them.</p>
 <p><em>New in 0.6.7:</em> <code>ScanParquet(dir)</code> reads every file below a directory as one frame,
 as Polars' <code>scan_parquet</code> does, and reads a hive dataset's partitions: each directory
 named <code>key=value</code> gives the rows of the files beneath it a column <code>key</code>, after the
