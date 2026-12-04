@@ -19,7 +19,7 @@ Step numbers below point at those records.
 
 ## Unreleased — toward v0.9.0
 
-On master after v0.8.2: steps 554 to 559 so far, the first of v0.9's Parquet half
+On master after v0.8.2: steps 554 to 560 so far, the first of v0.9's Parquet half
 ([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
 
 ### Added
@@ -91,6 +91,13 @@ With no option, the writer writes the same file as v0.8.2.
 
 ### Fixed
 
+- **Decimals stored as integers lost rows to pruning** (560): a DECIMAL of up to 18
+  digits, which Spark, DuckDB and Apache Iceberg's writers store in an INT32 or an
+  INT64, has statistics in its unscaled integers, 500 for 5.00. A filter comparing
+  it with an integer, `d == 5` or `d > 3`, compared the integer with them, skipped
+  the row groups those bounds ruled out, and lost their matching rows: `d == 5`
+  returned no 5.00. Every release with row-group pruning had it (step 71). A decimal
+  column's statistics now prune no comparison; `IsNull` and `IsNotNull` still prune.
 - **Legacy lists of one-field groups** (556): a LIST whose repeated group holds one
   field and is named `array` or ends in `_tuple` reads as a list of structs of that
   field, as Parquet's LogicalTypes.md and pyarrow read it. It read as a list of the
