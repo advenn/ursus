@@ -59,7 +59,9 @@ GROUPS = ["expressions", "format", "numodds", "rollmore", "dtmore",
           # step 556, nested Parquet columns at any depth
           "parquetnested",
           # step 558, Parquet maps
-          "parquetmap"]
+          "parquetmap",
+          # step 563, I1 of v0.9: Apache Iceberg's Avro manifests
+          "avroiceberg"]
 
 
 @dataclass

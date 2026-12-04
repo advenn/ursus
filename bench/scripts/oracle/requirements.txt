@@ -3,3 +3,7 @@ polars==2.1.0
 numpy==2.5.4
 # pyarrow writes and reads the parquetnested and parquetmap groups' files (steps 556, 558).
 pyarrow==25.0.1
+# fastavro reads, and pyiceberg's SQL catalog writes, the avroiceberg group's Avro files
+# (step 563); pyiceberg-core is its bucket transform's.
+fastavro==1.14.0
+pyiceberg[sql-sqlite,pyiceberg-core]==0.12.0

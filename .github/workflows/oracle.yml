@@ -16,6 +16,7 @@ on:
       - 'internal/source/parquet/**'
       - 'oracle_parquetnested_test.go'
       - 'oracle_parquetmap_test.go'
+      - 'oracle_avroiceberg_test.go'
   workflow_dispatch:
 
 # A newer push to a pull request cancels the run it supersedes (step 540); a run by
