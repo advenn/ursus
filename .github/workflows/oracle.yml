@@ -17,6 +17,9 @@ on:
       - 'oracle_parquetnested_test.go'
       - 'oracle_parquetmap_test.go'
       - 'oracle_avroiceberg_test.go'
+      - 'iceberg.go'
+      - 'iceberg_test.go'
+      - 'internal/source/iceberg/**'
   workflow_dispatch:
 
 # A newer push to a pull request cancels the run it supersedes (step 540); a run by
@@ -100,3 +103,13 @@ jobs:
 
       - name: pyarrow and Polars read each file of maps
         run: python -m bench.scripts.oracle.read_ursus_maps "${{ runner.temp }}/maps"
+
+      # Step 564: pyiceberg 0.12.0 writes Iceberg tables and reads each scan of them;
+      # ursus reads every one with ScanIceberg and holds it to pyiceberg's.
+      - name: pyiceberg writes tables
+        run: python -m bench.scripts.oracle.iceberg_tables "${{ runner.temp }}/iceberg"
+
+      - name: ursus reads each table as pyiceberg does
+        env:
+          URSUS_ICEBERG_DIR: ${{ runner.temp }}/iceberg
+        run: go test -count=1 -run '^TestIcebergTablesForPyiceberg$' .

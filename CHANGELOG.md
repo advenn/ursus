@@ -19,7 +19,7 @@ Step numbers below point at those records.
 
 ## Unreleased — toward v0.9.0
 
-On master after v0.8.2: steps 554 to 562 so far, the first of v0.9's Parquet half
+On master after v0.8.2: steps 554 to 564 so far, the first of v0.9's Parquet half
 ([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
 
 ### Added
@@ -103,6 +103,15 @@ On master after v0.8.2: steps 554 to 562 so far, the first of v0.9's Parquet hal
   modification time; `ParquetFile.Key` names a `ScanParquetFrom` file's bytes; a
   file of neither is read as before. `EngineStats` counts the cache's hits, misses,
   footers and bytes. Off by default.
+- **Apache Iceberg tables, read** (563, 564): `ScanIceberg(ctx, location)` reads a
+  table of format v1 or v2 from its directory or a metadata file: its current
+  snapshot, or one by ID (`WithIcebergSnapshot`) or as of a time (`WithIcebergAsOf`),
+  in that snapshot's schema. The manifests are read through arrow-go's `arrow/avro`
+  (the maintainer's choice after step 563's spike, which adds ten modules to the
+  build); the Parquet data files lazily, their columns matched by field ID: renamed,
+  reordered, added and dropped columns read as Iceberg reads them, an int widened to
+  a long and a float to a double. A snapshot with delete files, a data file in Avro
+  or ORC, and a table in object storage are refused until a later step reads them.
 
 With no option, the writer writes the same file as v0.8.2.
 

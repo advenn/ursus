@@ -192,6 +192,21 @@ other's dataset. `WithPartitionIncludeKey(false)` leaves the keys out of the fil
 without. The rows stream: each file is written under a temporary name and renamed as
 it ends.
 
+## Apache Iceberg
+
+`ScanIceberg(ctx, "warehouse/db/events")` reads an Iceberg table from its directory,
+whose `metadata/` holds its metadata files, or from one metadata file. Its current
+snapshot is read, or the one `WithIcebergSnapshot(id)` or `WithIcebergAsOf(t)` asks
+for, in that snapshot's schema. The metadata and manifests are read as it is called;
+the data files lazily, as `ScanParquet` reads files, each filter and projection
+reaching them. Columns are matched to the files by field ID, so a table whose schema
+has evolved reads as Iceberg reads it: a renamed or reordered column under its new
+name, a column added later null in older files, a dropped one not at all, an int
+promoted to a long and a float to a double widened.
+
+Not yet: a snapshot with delete files is refused, as are data files in Avro or ORC and
+tables in object storage; a field nested in a struct, list or map is matched by name.
+
 ## From object storage
 
 ursus has no S3 or GCS client of its own: each store wants its vendor's SDK, and ursus
