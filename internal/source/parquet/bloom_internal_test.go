@@ -129,7 +129,7 @@ func bloomFile(t testing.TB, seed uint64, groups, rows int, fpp float64) ([]byte
 		t.Fatal(err)
 	}
 	vals := make([][][]any, len(bloomColumns))
-	for g := range groups {
+	for range groups {
 		cols := make([]*data.Column, len(bloomColumns))
 		for i, c := range bloomColumns {
 			vs := make([]any, rows)
