@@ -1,4 +1,4 @@
-package readfuzz
+package readfuzz_test
 
 // Step 563, I1 of context_files/v0.9-scope.md: arrow-go's arrow/avro, which the spike
 // weighs for Iceberg's manifests (decision 1), under fuzzcheck's limits. Its seeds are
