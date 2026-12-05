@@ -17,10 +17,35 @@ Step numbers below point at those records.
 
 ---
 
-## Unreleased — toward v0.9.0
+## v0.9.0 — 2026-12-05
 
-On master after v0.8.2: steps 554 to 566 so far, the first of v0.9's Parquet half
-([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
+Everything since `v0.8.2` (2026-11-29): steps 554 to 566, released by step 567
+([`v0.9-scope.md`](./context_files/v0.9-scope.md)). This is v0.9's Parquet half,
+P1 to P6: nested columns at any depth, maps, field IDs, bloom filters and page
+indexes, write options, and a footer cache. It is also Apache Iceberg's read half,
+I1 to I4: a table read, pruned, and its deletes applied. Writing Iceberg tables (I5),
+and catalogs and object storage (I6), are to come in 0.9.x. The API only adds:
+`api/v0.9.0.txt` lists 2,520 features, v0.8.2's 2,481 and 39 new. The tag is
+off master.
+
+### What a v0.8.2 user can trip on
+
+- **Legacy Parquet lists read as lists of structs** (556): a LIST whose repeated
+  group holds one field and is named `array` or ends in `_tuple` reads as a list of
+  structs of that field, as LogicalTypes.md and pyarrow read it. v0.8.2 read a list
+  of the field's values. A repeated group outside a LIST reads as a list of structs;
+  v0.8.2 typed it as the struct and could not read its rows.
+- **A decimal stored as integers prunes no comparison** (560): v0.8.2 skipped row
+  groups by its unscaled bounds and lost matching rows. Those groups are read now,
+  and the rows returned.
+- **Files v0.8.2 refused now read**: nested columns at any depth (556), maps (558),
+  and every file parquet-mr writes (566), which is what Spark, Hive and Iceberg's Java
+  writers use.
+- **Ten more modules in the build** (563, 564): `ScanIceberg` reads manifests
+  through arrow-go's `arrow/avro`. That brings hamba/avro and twmb/avro, json-iterator
+  with modern-go's reflect2 and concurrent, tidwall's gjson, sjson, match and pretty,
+  and go-viper's mapstructure into `go.sum`.
+- With no option, the Parquet writer writes the same file as v0.8.2.
 
 ### Added
 
@@ -110,8 +135,8 @@ On master after v0.8.2: steps 554 to 566 so far, the first of v0.9's Parquet hal
   (the maintainer's choice after step 563's spike, which adds ten modules to the
   build); the Parquet data files lazily, their columns matched by field ID: renamed,
   reordered, added and dropped columns read as Iceberg reads them, an int widened to
-  a long and a float to a double. A snapshot with delete files, a data file in Avro
-  or ORC, and a table in object storage are refused until a later step reads them.
+  a long and a float to a double. A data file in Avro or ORC, and a table in object
+  storage, are refused until a later step reads them.
 - **Iceberg data files pruned** (565): a filter on a table `ScanIceberg` reads skips
   the data files their manifest entries rule out, before any is opened: by their
   partition values, under the identity, bucket, truncate, year, month, day and hour
@@ -122,15 +147,15 @@ On master after v0.8.2: steps 554 to 566 so far, the first of v0.9's Parquet hal
   files Iceberg's sequence numbers and partitions give it; an equality delete's null
   matches a null. A file of position deletes is read whole. Format v3's deletion
   vectors are refused.
-- **Parquet files from parquet-mr are read** (566): Spark's, Hive's and Iceberg's Java
-  writers list the deprecated BIT_PACKED among a column chunk's encodings, for its
-  levels, and ursus refused every such file before reading a page. The levels are
-  read; a page whose values claim BIT_PACKED is still refused.
 
 With no option, the writer writes the same file as v0.8.2.
 
 ### Fixed
 
+- **Parquet files from parquet-mr are read** (566): Spark's, Hive's and Iceberg's Java
+  writers list the deprecated BIT_PACKED among a column chunk's encodings, for its
+  levels, and ursus refused every such file before reading a page. The levels are
+  read; a page whose values claim BIT_PACKED is still refused.
 - **Decimals stored as integers lost rows to pruning** (560): a DECIMAL of up to 18
   digits, which Spark, DuckDB and Apache Iceberg's writers store in an INT32 or an
   INT64, has statistics in its unscaled integers, 500 for 5.00. A filter comparing
