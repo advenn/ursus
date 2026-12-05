@@ -158,7 +158,8 @@ func TestSinkIcebergRefusesALateCommit(t *testing.T) {
 	ursustest.AssertFrameEqual(t, got, want)
 }
 
-// TestSinkIcebergIsRefused: a table of format v1, a partitioned one, a catalog's, a
+// TestSinkIcebergIsRefused: a table of format v1, one partitioned by a transform ursus
+// does not write, a catalog's, a
 // column the table has not or of a narrower type than the frame's, a required column
 // missing, and a type Iceberg's v2 has not, each refused by its kind before anything
 // is written.
@@ -172,7 +173,7 @@ func TestSinkIcebergIsRefused(t *testing.T) {
 	v2 := `{"format-version":2,"location":"/t",` + schema +
 		`,"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"current-snapshot-id":-1}`
 	partitioned := `{"format-version":2,"location":"/t",` + schema +
-		`,"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[{"source-id":1,"field-id":1000,"name":"id","transform":"identity"}]}],"current-snapshot-id":-1}`
+		`,"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[{"source-id":1,"field-id":1000,"name":"id_z","transform":"zorder"}]}],"current-snapshot-id":-1}`
 	v1 := `{"format-version":1,"location":"/t",` + schema + `,"partition-spec":[],"current-snapshot-id":-1}`
 	catalogs := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(catalogs, "metadata"), 0o755); err != nil {
@@ -189,7 +190,7 @@ func TestSinkIcebergIsRefused(t *testing.T) {
 		is    error
 	}{
 		{"format v1", ursus.Frame(ids), table(v1), ursus.ErrUnsupported},
-		{"partitioned", ursus.Frame(ids), table(partitioned), ursus.ErrUnsupported},
+		{"a transform ursus does not write", ursus.Frame(ids), table(partitioned), ursus.ErrUnsupported},
 		{"a catalog's", ursus.Frame(ids), catalogs, ursus.ErrUnsupported},
 		{"a column the table has not", ursus.Frame(ids, ursus.Values("x", []int64{1, 2})), table(v2), ursus.ErrSchema},
 		{"narrower in the table", ursus.Frame(ids, ursus.Values("n", []int64{1, 2})), table(v2), ursus.ErrSchema},
