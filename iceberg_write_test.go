@@ -256,9 +256,9 @@ func TestIcebergSinkForSpark(t *testing.T) {
 		Want  string `json:"want"`
 	}
 	var cases []sinkCase
-	check := func(name, table string, want *ursus.LazyFrame, writes ...*ursus.LazyFrame) {
+	check := func(name, table string, want *ursus.LazyFrame, writes []*ursus.LazyFrame, opts ...ursus.IcebergSinkOption) {
 		for i, w := range writes {
-			if err := w.SinkIceberg(ctx, table); err != nil {
+			if err := w.SinkIceberg(ctx, table, opts...); err != nil {
 				t.Fatalf("%s, write %d: %v", name, i, err)
 			}
 		}
@@ -284,9 +284,18 @@ func TestIcebergSinkForSpark(t *testing.T) {
 	}
 	check("spark_made_v2", sink.SparkMade.Table,
 		ursus.Concat([]*ursus.LazyFrame{ursus.ScanParquet(sink.SparkMade.Want), sparkRows(100, 120)}),
-		sparkRows(100, 120))
+		[]*ursus.LazyFrame{sparkRows(100, 120)})
 	check("ursus_made_v2", filepath.Join(sink.DB, "ursus_made_v2"), sparkRows(0, 50),
-		sparkRows(0, 30), sparkRows(30, 50))
+		[]*ursus.LazyFrame{sparkRows(0, 30), sparkRows(30, 50)})
+	// Step 569: eq_v2, of equality deletes, overwritten: its data and delete files are
+	// marked deleted, and Spark and pyiceberg read the new rows alone (pyiceberg
+	// refuses a live equality delete).
+	ids, kinds, ns := make([]int64, 20), make([]string, 20), make([]int32, 20)
+	for k := range 20 {
+		ids[k], kinds[k], ns[k] = int64(500+k), "o", int32(k%3)
+	}
+	over := ursus.Frame(ursus.Values("id", ids), ursus.Values("kind", kinds), ursus.Values("n", ns))
+	check("eq_v2", filepath.Join(sink.DB, "eq_v2"), over, []*ursus.LazyFrame{over}, ursus.WithIcebergOverwrite())
 	out, err := json.MarshalIndent(cases, "", " ")
 	if err != nil {
 		t.Fatal(err)
@@ -294,4 +303,70 @@ func TestIcebergSinkForSpark(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "sink_cases.json"), out, 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestSinkIcebergOverwrite (step 569): an overwrite reads as its rows alone, the
+// snapshot before it as the rows it replaced; an overwrite of none empties the table,
+// and an append after reads as its rows.
+func TestSinkIcebergOverwrite(t *testing.T) {
+	ctx := t.Context()
+	loc := filepath.Join(t.TempDir(), "t")
+	read := func(opts ...ursus.IcebergOption) *ursus.DataFrame {
+		t.Helper()
+		lf, err := ursus.ScanIceberg(ctx, loc, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		df, err := lf.Sort(ursus.Asc(ursus.Col("id"))).Collect(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return df
+	}
+	collect := func(lf *ursus.LazyFrame) *ursus.DataFrame {
+		t.Helper()
+		df, err := asWritten(lf).Collect(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return df
+	}
+	for _, w := range []struct {
+		rows      *ursus.LazyFrame
+		overwrite bool
+	}{{sinkRows(0, 20), false}, {sinkRows(20, 30), false}, {sinkRows(100, 115), true}} {
+		var opts []ursus.IcebergSinkOption
+		if w.overwrite {
+			opts = append(opts, ursus.WithIcebergOverwrite())
+		}
+		if err := w.rows.SinkIceberg(ctx, loc, opts...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ursustest.AssertFrameEqual(t, read(), collect(sinkRows(100, 115)))
+
+	b, err := os.ReadFile(filepath.Join(loc, "metadata", "v3.metadata.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta struct {
+		Snapshots []struct {
+			ID int64 `json:"snapshot-id"`
+		} `json:"snapshots"`
+	}
+	if err := json.Unmarshal(b, &meta); err != nil || len(meta.Snapshots) != 3 {
+		t.Fatalf("v3.metadata.json: %v, %d snapshots", err, len(meta.Snapshots))
+	}
+	ursustest.AssertFrameEqual(t, read(ursus.WithIcebergSnapshot(meta.Snapshots[1].ID)), collect(sinkRows(0, 30)))
+
+	if err := sinkRows(0, 0).SinkIceberg(ctx, loc, ursus.WithIcebergOverwrite()); err != nil {
+		t.Fatal(err)
+	}
+	if df := read(); df.Height() != 0 {
+		t.Fatalf("an overwrite of no rows left %d", df.Height())
+	}
+	if err := sinkRows(200, 205).SinkIceberg(ctx, loc); err != nil {
+		t.Fatal(err)
+	}
+	ursustest.AssertFrameEqual(t, read(), collect(sinkRows(200, 205)))
 }

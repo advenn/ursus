@@ -223,7 +223,8 @@ The table is a path's, laid out as Hadoop's catalog and Spark's lay one out:
 `metadata/v<N>.metadata.json` and `version-hint.text`. Spark's Hadoop catalog and
 pyiceberg read what it writes. Each write commits the next metadata version. Where
 another writer committed first, it is refused with `ErrIcebergCommitConflict` and
-can be made again. A partitioned table, and a table a catalog holds, are refused for
+can be made again. `WithIcebergOverwrite()` replaces the table's rows instead, and
+time travel still reads the snapshots before. A partitioned table, and a table a catalog holds, are refused for
 now.
 
 Not yet: format v3's deletion vectors are refused, as are data files in Avro or ORC and
