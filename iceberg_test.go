@@ -292,3 +292,69 @@ func TestIcebergPruningForPyiceberg(t *testing.T) {
 		}
 	}
 }
+
+// TestIcebergDeletesForSpark (step 566, I4): where URSUS_ICEBERG_DELETES_DIR names the
+// directory iceberg_deletes.py wrote, every table Spark wrote with position and
+// equality deletes reads as its rows with the deleted rows removed by hand, whole and
+// filtered and narrowed through the deletes; a table of deletion vectors is refused.
+func TestIcebergDeletesForSpark(t *testing.T) {
+	dir := os.Getenv("URSUS_ICEBERG_DELETES_DIR")
+	if dir == "" {
+		t.Skip("URSUS_ICEBERG_DELETES_DIR names no directory; the oracle workflow's iceberg-deletes job sets it")
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Name    string `json:"name"`
+		Table   string `json:"table"`
+		Want    string `json:"want"`
+		Refused bool   `json:"refused"`
+	}
+	if err := json.Unmarshal(b, &cases); err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) == 0 {
+		t.Fatal("no table to check")
+	}
+	ctx := t.Context()
+	c := ursus.Col
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			lf, err := ursus.ScanIceberg(ctx, tc.Table)
+			if tc.Refused {
+				if err == nil {
+					_, err = lf.Collect(ctx)
+				}
+				if !errors.Is(err, ursus.ErrUnsupported) {
+					t.Fatalf("%v, not refused as unsupported", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, q := range []struct {
+				what string
+				of   func(*ursus.LazyFrame) *ursus.LazyFrame
+			}{
+				{"whole", func(lf *ursus.LazyFrame) *ursus.LazyFrame { return lf }},
+				{"id < 40, id alone", func(lf *ursus.LazyFrame) *ursus.LazyFrame {
+					return lf.Filter(c("id").Lt(int64(40))).Select(c("id"))
+				}},
+			} {
+				got, err := q.of(lf).Sort(ursus.Asc(c("id"))).Collect(ctx)
+				if err != nil {
+					t.Fatalf("%s: %v", q.what, err)
+				}
+				want, err := q.of(ursus.ScanParquet(tc.Want)).Sort(ursus.Asc(c("id"))).Collect(ctx)
+				if err != nil {
+					t.Fatalf("%s: %v", q.what, err)
+				}
+				t.Logf("%s: %d rows", q.what, got.Height())
+				ursustest.AssertFrameEqual(t, got, want)
+			}
+		})
+	}
+}

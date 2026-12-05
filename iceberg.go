@@ -2,10 +2,14 @@ package ursus
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"time"
 
+	"github.com/advenn/ursus/dtype"
 	"github.com/advenn/ursus/internal/source/iceberg"
 	"github.com/advenn/ursus/internal/source/parquet"
+	"github.com/advenn/ursus/internal/uerr"
 )
 
 // IcebergOption configures ScanIceberg. New in 0.9.0.
@@ -44,10 +48,15 @@ func WithIcebergAsOf(t time.Time) IcebergOption {
 // a long, and a float to a double, are widened. Format versions 1 and 2 are read,
 // their Parquet data files.
 //
-// Refused, as an unsupported error, until a later step reads them: a snapshot with
-// delete files (format v2's position and equality deletes, v3's deletion vectors),
-// data files in Avro or ORC, and a table in object storage (s3:, gs:, abfs:) rather
-// than local files. A field nested in a struct, a list or a map is matched by name,
+// Format v2's deletes are applied (step 566): a position delete drops the rows it
+// names of a file, an equality delete the rows whose values in its columns equal one
+// of its rows', a null equal to a null, each to the files Iceberg's sequence numbers
+// and partitions apply it to. A file of position deletes is read whole, a filter
+// reaching it only once its rows are numbered.
+//
+// Refused, as an unsupported error, until a later step reads them: v3's deletion
+// vectors, data files in Avro or ORC, and a table in object storage (s3:, gs:, abfs:)
+// rather than local files. A field nested in a struct, a list or a map is matched by name,
 // not by field ID; a decimal whose precision a file holds narrower than the table's
 // is refused. New in 0.9.0.
 func ScanIceberg(ctx context.Context, location string, opts ...IcebergOption) (*LazyFrame, error) {
@@ -67,28 +76,154 @@ func ScanIceberg(ctx context.Context, location string, opts ...IcebergOption) (*
 	if err != nil {
 		return nil, err
 	}
-	var files []iceberg.DataFile
+	var fs iceberg.Files
 	if snap != nil {
-		if files, err = t.DataFiles(ctx, snap, sch); err != nil {
+		got, err := t.Files(ctx, snap, sch)
+		if err != nil {
 			return nil, err
 		}
+		fs = *got
 	}
-	if len(files) == 0 {
+	if len(fs.Data) == 0 {
 		return emptyFrame(schema), nil
 	}
-	opens := make([]parquet.Opener, len(files))
-	names := make([]string, len(files))
+	return icebergFrame(&fs, schema, byID, "iceberg table "+location)
+}
+
+// icebergPosition is the column a data file's row positions are numbered in, to meet
+// its position deletes: a name no table column has.
+const icebergPosition = "\x00iceberg position"
+
+// icebergFrame reads the data files of fs, its deletes applied (step 566). The files
+// no delete applies to are one Parquet scan, as without deletes. A file a position
+// delete applies to is scanned alone, its rows numbered as they lie in it, and those
+// whose position a delete gives it are dropped, an anti-join on the position; the
+// rows of files an equality delete applies to are anti-joined with its rows on its
+// columns, a null equal to a null, as Iceberg has it. A filter reaches the files of
+// no deletes and of equality deletes; a file of position deletes is read whole, as
+// numbering its rows asks.
+func icebergFrame(fs *iceberg.Files, schema *Schema, byID map[int32]string, desc string) (*LazyFrame, error) {
+	scanOf := func(files []iceberg.DataFile) *LazyFrame {
+		opens, names := make([]parquet.Opener, len(files)), make([]string, len(files))
+		for i, f := range files {
+			opens[i], names[i] = fileOpener(f.Path), f.Path
+		}
+		o := parquet.DefaultOptions()
+		o.Evolve = parquet.Evolution{Schema: schema, InsertMissing: true, IgnoreExtra: true,
+			UpcastInts: true, UpcastFloats: true, ByFieldID: byID}
+		// A filter skips the files their manifest entries rule out (step 565): by
+		// their partition values and their columns' bounds and null counts.
+		o.FileFacts = func(k int) map[string]parquet.ColumnFacts { return files[k].Facts }
+		return scan(parquet.NewNamed(opens, names, desc, o))
+	}
+	if len(fs.Deletes) == 0 {
+		return scanOf(fs.Data), nil
+	}
+	applied, err := fs.Applied()
+	if err != nil {
+		return nil, err
+	}
+	// Files a position delete applies to, one a group; the rest grouped by the
+	// equality deletes that apply to them, in the order of their first file.
+	type group struct {
+		files []iceberg.DataFile
+		dels  []int
+		pos   bool
+	}
+	var groups []*group
+	byKey := map[string]*group{}
+	for i, d := range fs.Data {
+		pos := false
+		for _, j := range applied[i] {
+			pos = pos || fs.Deletes[j].Equality == nil
+		}
+		if pos {
+			if d.Rows > math.MaxUint32 {
+				return nil, uerr.New(uerr.KindUnsupported, "scan_iceberg",
+					"%s has %d rows and position deletes; ursus numbers a file's rows in 32 bits", d.URI, d.Rows)
+			}
+			groups = append(groups, &group{files: []iceberg.DataFile{d}, dels: applied[i], pos: true})
+			continue
+		}
+		key := fmt.Sprint(applied[i])
+		g := byKey[key]
+		if g == nil {
+			g = &group{dels: applied[i]}
+			byKey[key] = g
+			groups = append(groups, g)
+		}
+		g.files = append(g.files, d)
+	}
+	parts := make([]*LazyFrame, 0, len(groups))
+	for _, g := range groups {
+		lf := scanOf(g.files)
+		var positions []iceberg.DeleteFile
+		var eqKeys []string
+		eqSets := map[string][]iceberg.DeleteFile{}
+		for _, j := range g.dels {
+			d := fs.Deletes[j]
+			if d.Equality == nil {
+				positions = append(positions, d)
+				continue
+			}
+			key := fmt.Sprint(d.Equality)
+			if _, ok := eqSets[key]; !ok {
+				eqKeys = append(eqKeys, key)
+			}
+			eqSets[key] = append(eqSets[key], d)
+		}
+		if g.pos {
+			ps, err := dtype.NewSchema(dtype.Field{Name: "file_path", Type: dtype.String, Nullable: true},
+				dtype.Field{Name: "pos", Type: dtype.Int64, Nullable: true})
+			if err != nil {
+				return nil, err
+			}
+			dels := deleteScan(positions, ps, nil, desc).
+				Filter(Col("file_path").Eq(g.files[0].URI)).
+				Select(Col("pos").Alias(icebergPosition))
+			lf = lf.WithRowIndex(icebergPosition, 0).
+				WithColumns(Col(icebergPosition).Cast(Int64)).
+				Join(dels, JoinOn(Col(icebergPosition)), JoinHow(JoinAnti)).
+				Drop(icebergPosition)
+		}
+		for _, key := range eqKeys {
+			set := eqSets[key]
+			var fields []dtype.Field
+			var on []Expr
+			for _, id := range set[0].Equality {
+				name, ok := byID[id]
+				if !ok {
+					return nil, uerr.New(uerr.KindUnsupported, "scan_iceberg",
+						"the equality delete %s is on field %d, which the schema the scan reads has not", set[0].URI, id)
+				}
+				f := schema.Field(schema.IndexOf(name))
+				fields = append(fields, dtype.Field{Name: name, Type: f.Type, Nullable: true})
+				on = append(on, Col(name))
+			}
+			ks, err := dtype.NewSchema(fields...)
+			if err != nil {
+				return nil, uerr.Wrap(err, uerr.KindValue, "scan_iceberg", "the equality delete %s", set[0].URI)
+			}
+			lf = lf.Join(deleteScan(set, ks, byID, desc), JoinOn(on...), JoinHow(JoinAnti), JoinNullsEqual(true))
+		}
+		parts = append(parts, lf)
+	}
+	if len(parts) == 1 {
+		return parts[0], nil
+	}
+	return Concat(parts), nil
+}
+
+// deleteScan reads delete files as schema s: position deletes by name, equality
+// deletes by field ID (byID), as their data files are read.
+func deleteScan(files []iceberg.DeleteFile, s *Schema, byID map[int32]string, desc string) *LazyFrame {
+	opens, names := make([]parquet.Opener, len(files)), make([]string, len(files))
 	for i, f := range files {
 		opens[i], names[i] = fileOpener(f.Path), f.Path
 	}
 	o := parquet.DefaultOptions()
-	o.Evolve = parquet.Evolution{Schema: schema, InsertMissing: true, IgnoreExtra: true,
-		UpcastInts: true, UpcastFloats: true, ByFieldID: byID}
-	// A filter skips the files their manifest entries rule out (step 565): by their
-	// partition values and their columns' bounds and null counts.
-	o.FileFacts = func(k int) map[string]parquet.ColumnFacts { return files[k].Facts }
-	desc := "iceberg table " + location
-	return scan(parquet.NewNamed(opens, names, desc, o)), nil
+	o.Evolve = parquet.Evolution{Schema: s, IgnoreExtra: true, UpcastInts: true, UpcastFloats: true, ByFieldID: byID}
+	return scan(parquet.NewNamed(opens, names, desc+", its deletes", o))
 }
 
 // emptyFrame is a frame of no rows and schema s: a table with no snapshot yet, or a

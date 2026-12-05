@@ -212,7 +212,12 @@ column. On a table partitioned by `month(day)`,
 time literal prunes when it is cast to the column's own type, as it does for
 `ScanParquet`.
 
-Not yet: a snapshot with delete files is refused, as are data files in Avro or ORC and
+Format v2's deletes are applied: a position delete drops the rows it names of a file,
+and an equality delete the rows equal to one of its rows in its columns, a null equal
+to a null, each where Iceberg's sequence numbers and partitions apply it. A file with
+position deletes is read whole before a filter, as its rows must be numbered.
+
+Not yet: format v3's deletion vectors are refused, as are data files in Avro or ORC and
 tables in object storage; a field nested in a struct, list or map is matched by name.
 
 ## From object storage
