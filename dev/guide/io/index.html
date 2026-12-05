@@ -1991,7 +1991,11 @@ column. On a table partitioned by <code>month(day)</code>,
 <code>Filter(Col("day").Eq(Lit(t).Cast(Date)))</code> opens only the files of t's month. A date or
 time literal prunes when it is cast to the column's own type, as it does for
 <code>ScanParquet</code>.</p>
-<p>Not yet: a snapshot with delete files is refused, as are data files in Avro or ORC and
+<p>Format v2's deletes are applied: a position delete drops the rows it names of a file,
+and an equality delete the rows equal to one of its rows in its columns, a null equal
+to a null, each where Iceberg's sequence numbers and partitions apply it. A file with
+position deletes is read whole before a filter, as its rows must be numbered.</p>
+<p>Not yet: format v3's deletion vectors are refused, as are data files in Avro or ORC and
 tables in object storage; a field nested in a struct, list or map is matched by name.</p>
 <h2 id="from-object-storage">From object storage<a class="headerlink" href="#from-object-storage" title="Permanent link">&para;</a></h2>
 <p>ursus has no S3 or GCS client of its own: each store wants its vendor's SDK, and ursus
