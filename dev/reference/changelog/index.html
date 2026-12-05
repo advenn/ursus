@@ -4196,7 +4196,7 @@ rule and are the last.</p>
 Step numbers below point at those records.</p>
 <hr />
 <h2 id="unreleased-toward-v091">Unreleased — toward v0.9.1<a class="headerlink" href="#unreleased-toward-v091" title="Permanent link">&para;</a></h2>
-<p>On master after v0.9.0: steps 568 and 569 so far, the first of I5 and I6, Iceberg's write half
+<p>On master after v0.9.0: steps 568 to 570 so far, the first of I5 and I6, Iceberg's write half
 (<a href="https://github.com/advenn/ursus/blob/master/context_files/v0.9-scope.md"><code>v0.9-scope.md</code></a>).</p>
 <h3 id="added">Added<a class="headerlink" href="#added" title="Permanent link">&para;</a></h3>
 <ul>
@@ -4206,8 +4206,8 @@ Step numbers below point at those records.</p>
   bounds and null counts, and the next metadata version, <code>v&lt;N+1&gt;.metadata.json</code>.
   Where location holds no table, a new one is made, format v2, unpartitioned. A
   commit another writer's came before is refused, nothing of it left in the table,
-  with an error that wraps <code>ErrIcebergCommitConflict</code>. Refused for now: partitioned
-  tables, tables of format v1 or v3, tables a catalog holds, and nested columns.
+  with an error that wraps <code>ErrIcebergCommitConflict</code>. Refused for now:
+  tables of format v1 or v3, tables a catalog holds, and nested columns.
   Manifests are written by hamba/avro, which arrow-go's <code>arrow/avro</code> already brought
   into the build. It is imported directly now, and brings golang/snappy, an eleventh
   module.</li>
@@ -4215,6 +4215,10 @@ Step numbers below point at those records.</p>
   the query's, as Polars' <code>write_iceberg(mode="overwrite")</code>. The table's earlier data
   and delete files are marked deleted in the new snapshot and kept for the snapshots
   before it, which still read them. An overwrite of no rows empties the table.</li>
+<li><strong>Partitioned Iceberg tables written</strong> (570): <code>SinkIceberg</code> appends to, and
+  overwrites, a table partitioned by identity, bucket, truncate, year, month, day,
+  hour or void. Each row's partition values are computed as Iceberg's spec has them,
+  and each partition is streamed to a data file of its own.</li>
 </ul>
 <hr />
 <h2 id="v090-2026-12-05">v0.9.0 — 2026-12-05<a class="headerlink" href="#v090-2026-12-05" title="Permanent link">&para;</a></h2>
