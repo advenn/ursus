@@ -4196,7 +4196,7 @@ rule and are the last.</p>
 Step numbers below point at those records.</p>
 <hr />
 <h2 id="unreleased-toward-v091">Unreleased — toward v0.9.1<a class="headerlink" href="#unreleased-toward-v091" title="Permanent link">&para;</a></h2>
-<p>On master after v0.9.0: step 568 so far, the first of I5 and I6, Iceberg's write half
+<p>On master after v0.9.0: steps 568 and 569 so far, the first of I5 and I6, Iceberg's write half
 (<a href="https://github.com/advenn/ursus/blob/master/context_files/v0.9-scope.md"><code>v0.9-scope.md</code></a>).</p>
 <h3 id="added">Added<a class="headerlink" href="#added" title="Permanent link">&para;</a></h3>
 <ul>
@@ -4211,6 +4211,10 @@ Step numbers below point at those records.</p>
   Manifests are written by hamba/avro, which arrow-go's <code>arrow/avro</code> already brought
   into the build. It is imported directly now, and brings golang/snappy, an eleventh
   module.</li>
+<li><strong>Iceberg overwrites</strong> (569): <code>WithIcebergOverwrite()</code> replaces a table's rows with
+  the query's, as Polars' <code>write_iceberg(mode="overwrite")</code>. The table's earlier data
+  and delete files are marked deleted in the new snapshot and kept for the snapshots
+  before it, which still read them. An overwrite of no rows empties the table.</li>
 </ul>
 <hr />
 <h2 id="v090-2026-12-05">v0.9.0 — 2026-12-05<a class="headerlink" href="#v090-2026-12-05" title="Permanent link">&para;</a></h2>
