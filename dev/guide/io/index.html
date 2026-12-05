@@ -1995,6 +1995,14 @@ time literal prunes when it is cast to the column's own type, as it does for
 and an equality delete the rows equal to one of its rows in its columns, a null equal
 to a null, each where Iceberg's sequence numbers and partitions apply it. A file with
 position deletes is read whole before a filter, as its rows must be numbered.</p>
+<p><code>lf.SinkIceberg(ctx, "warehouse/db/events")</code> appends a query's rows to a table, or
+makes the table where there is none: format v2, unpartitioned, of the frame's columns.
+The table is a path's, laid out as Hadoop's catalog and Spark's lay one out:
+<code>metadata/v&lt;N&gt;.metadata.json</code> and <code>version-hint.text</code>. Spark's Hadoop catalog and
+pyiceberg read what it writes. Each write commits the next metadata version. Where
+another writer committed first, it is refused with <code>ErrIcebergCommitConflict</code> and
+can be made again. A partitioned table, and a table a catalog holds, are refused for
+now.</p>
 <p>Not yet: format v3's deletion vectors are refused, as are data files in Avro or ORC and
 tables in object storage; a field nested in a struct, list or map is matched by name.</p>
 <h2 id="from-object-storage">From object storage<a class="headerlink" href="#from-object-storage" title="Permanent link">&para;</a></h2>
