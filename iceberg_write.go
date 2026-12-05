@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/advenn/ursus/internal/data"
 	"github.com/advenn/ursus/internal/exec"
+	"github.com/advenn/ursus/internal/kernel"
 	"github.com/advenn/ursus/internal/physical"
 	"github.com/advenn/ursus/internal/source/iceberg"
 	"github.com/advenn/ursus/internal/source/parquet"
@@ -55,7 +57,10 @@ func WithIcebergOverwrite() IcebergSinkOption {
 // Categorical or Enum a string, a Datetime of up to microseconds a timestamp, a
 // timestamptz where it has a zone.
 //
-// Refused, until a later release writes them: a partitioned table, a table of format
+// A partitioned table is written by its spec (step 570): each row's partition values
+// computed by its transforms, a data file a partition.
+//
+// Refused, until a later release writes them: a table of format
 // v1 or v3, a table a catalog holds (its metadata files named otherwise), nested
 // columns, nanosecond times and datetimes, and Uint64. New in 0.9.1.
 func (lf *LazyFrame) SinkIceberg(ctx context.Context, location string, opts ...IcebergSinkOption) (err error) {
@@ -99,7 +104,12 @@ func (lf *LazyFrame) SinkIceberg(ctx context.Context, location string, opts ...I
 	if schemaErr != nil {
 		return schemaErr
 	}
-	if err := writeDataFile(ctx, root, w.DataPath, cfg.write); err != nil {
+	if w.Partitioned() {
+		err = writePartitioned(ctx, root, w, cfg.write)
+	} else {
+		err = writeDataFile(ctx, root, w.DataPath, cfg.write)
+	}
+	if err != nil {
 		return err
 	}
 	return w.Commit(ctx)
@@ -138,6 +148,94 @@ func writeDataFile(ctx context.Context, root physical.Operator, path string, o p
 	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return uerr.Wrap(err, uerr.KindIO, "sink_iceberg", "renaming to %s", path)
+	}
+	return nil
+}
+
+// writePartitioned writes root's rows to a partitioned table's data files (step 570):
+// each batch's rows split by their partition, each partition's streamed to a file of
+// its own, opened as its first row comes, each written to a temporary name and
+// renamed as the query ends. Memory is a row group a partition written to.
+func writePartitioned(ctx context.Context, root physical.Operator, w *iceberg.Write, o parquet.WriteOptions) (err error) {
+	type file struct {
+		path string
+		tmp  *os.File
+		pw   *parquet.Writer
+	}
+	files := map[string]*file{}
+	var order []*file
+	defer func() {
+		for _, f := range order {
+			if f.pw != nil {
+				f.pw.Close()
+			}
+			f.tmp.Close()
+			os.Remove(f.tmp.Name()) // a no-op for a file renamed
+		}
+	}()
+	s := exec.Schema(root)
+	for b, err := range exec.Batches(ctx, root) {
+		if err != nil {
+			return err
+		}
+		keys, values, err := w.Partitions(b)
+		if err != nil {
+			return err
+		}
+		rows := map[string][]int32{}
+		var seen []string
+		for i, k := range keys {
+			if _, ok := rows[k]; !ok {
+				seen = append(seen, k)
+			}
+			rows[k] = append(rows[k], int32(i))
+		}
+		for _, k := range seen {
+			f := files[k]
+			if f == nil {
+				path, err := w.NewFile(values[k])
+				if err != nil {
+					return err
+				}
+				tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+				if err != nil {
+					return uerr.Wrap(err, uerr.KindIO, "sink_iceberg", "creating a data file under %s", filepath.Dir(path))
+				}
+				f = &file{path: path, tmp: tmp}
+				files[k], order = f, append(order, f)
+				if f.pw, err = parquet.NewWriter(tmp, s, o); err != nil {
+					return err
+				}
+			}
+			part := b
+			if len(rows[k]) != b.Rows() {
+				cols := make([]*data.Column, len(s.FieldSlice()))
+				for j := range cols {
+					if cols[j], err = kernel.Take(b.Column(j), rows[k]); err != nil {
+						return err
+					}
+				}
+				if part, err = data.NewBatch(s, cols); err != nil {
+					return err
+				}
+			}
+			if err := f.pw.WriteBatch(part); err != nil {
+				return err
+			}
+		}
+	}
+	for _, f := range order {
+		pw := f.pw
+		f.pw = nil
+		if err := pw.Close(); err != nil {
+			return err
+		}
+		if err := f.tmp.Close(); err != nil {
+			return uerr.Wrap(err, uerr.KindIO, "sink_iceberg", "closing %s", f.tmp.Name())
+		}
+		if err := os.Rename(f.tmp.Name(), f.path); err != nil {
+			return uerr.Wrap(err, uerr.KindIO, "sink_iceberg", "renaming to %s", f.path)
+		}
 	}
 	return nil
 }

@@ -158,7 +158,8 @@ func TestSinkIcebergRefusesALateCommit(t *testing.T) {
 	ursustest.AssertFrameEqual(t, got, want)
 }
 
-// TestSinkIcebergIsRefused: a table of format v1, a partitioned one, a catalog's, a
+// TestSinkIcebergIsRefused: a table of format v1, one partitioned by a transform ursus
+// does not write, a catalog's, a
 // column the table has not or of a narrower type than the frame's, a required column
 // missing, and a type Iceberg's v2 has not, each refused by its kind before anything
 // is written.
@@ -172,7 +173,7 @@ func TestSinkIcebergIsRefused(t *testing.T) {
 	v2 := `{"format-version":2,"location":"/t",` + schema +
 		`,"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"current-snapshot-id":-1}`
 	partitioned := `{"format-version":2,"location":"/t",` + schema +
-		`,"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[{"source-id":1,"field-id":1000,"name":"id","transform":"identity"}]}],"current-snapshot-id":-1}`
+		`,"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[{"source-id":1,"field-id":1000,"name":"id_z","transform":"zorder"}]}],"current-snapshot-id":-1}`
 	v1 := `{"format-version":1,"location":"/t",` + schema + `,"partition-spec":[],"current-snapshot-id":-1}`
 	catalogs := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(catalogs, "metadata"), 0o755); err != nil {
@@ -189,7 +190,7 @@ func TestSinkIcebergIsRefused(t *testing.T) {
 		is    error
 	}{
 		{"format v1", ursus.Frame(ids), table(v1), ursus.ErrUnsupported},
-		{"partitioned", ursus.Frame(ids), table(partitioned), ursus.ErrUnsupported},
+		{"a transform ursus does not write", ursus.Frame(ids), table(partitioned), ursus.ErrUnsupported},
 		{"a catalog's", ursus.Frame(ids), catalogs, ursus.ErrUnsupported},
 		{"a column the table has not", ursus.Frame(ids, ursus.Values("x", []int64{1, 2})), table(v2), ursus.ErrSchema},
 		{"narrower in the table", ursus.Frame(ids, ursus.Values("n", []int64{1, 2})), table(v2), ursus.ErrSchema},
@@ -239,21 +240,24 @@ func TestIcebergSinkForSpark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	type made struct {
+		Table string `json:"table"`
+		Want  string `json:"want"`
+	}
 	var sink struct {
-		DB        string `json:"db"`
-		SparkMade struct {
-			Table string `json:"table"`
-			Want  string `json:"want"`
-		} `json:"spark_made"`
+		DB          string          `json:"db"`
+		SparkMade   made            `json:"spark_made"`
+		Partitioned map[string]made `json:"partitioned"`
 	}
 	if err := json.Unmarshal(b, &sink); err != nil {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
 	type sinkCase struct {
-		Name  string `json:"name"`
-		Table string `json:"table"`
-		Want  string `json:"want"`
+		Name     string `json:"name"`
+		Table    string `json:"table"`
+		Want     string `json:"want"`
+		Filtered bool   `json:"filtered"`
 	}
 	var cases []sinkCase
 	check := func(name, table string, want *ursus.LazyFrame, writes []*ursus.LazyFrame, opts ...ursus.IcebergSinkOption) {
@@ -296,6 +300,16 @@ func TestIcebergSinkForSpark(t *testing.T) {
 	}
 	over := ursus.Frame(ursus.Values("id", ids), ursus.Values("kind", kinds), ursus.Values("n", ns))
 	check("eq_v2", filepath.Join(sink.DB, "eq_v2"), over, []*ursus.LazyFrame{over}, ursus.WithIcebergOverwrite())
+	// Step 570: the tables Spark made partitioned, appended to, their reads filtered.
+	if len(sink.Partitioned) != 2 {
+		t.Fatalf("sink.json names %d partitioned tables", len(sink.Partitioned))
+	}
+	for _, name := range []string{"spark_parts_v2", "spark_hours_v2"} {
+		m := sink.Partitioned[name]
+		check(name, m.Table, ursus.Concat([]*ursus.LazyFrame{ursus.ScanParquet(m.Want), sparkRows(100, 130)}),
+			[]*ursus.LazyFrame{sparkRows(100, 130)})
+		cases[len(cases)-1].Filtered = true
+	}
 	out, err := json.MarshalIndent(cases, "", " ")
 	if err != nil {
 		t.Fatal(err)
@@ -369,4 +383,101 @@ func TestSinkIcebergOverwrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	ursustest.AssertFrameEqual(t, read(), collect(sinkRows(200, 205)))
+}
+
+// partitionedTable is a table of a path, of format v2 and no snapshot yet, of
+// sparkRows' columns and a spec of every transform SinkIceberg writes.
+func partitionedTable(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "parts")
+	if err := os.MkdirAll(filepath.Join(dir, "metadata"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	loc, _ := json.Marshal(dir)
+	meta := `{"format-version":2,"table-uuid":"6c1bd1a6-87a4-4b6c-9b0c-5a4e3a2d1f00","location":` + string(loc) +
+		`,"last-sequence-number":0,"last-updated-ms":0,"last-column-id":6,"current-schema-id":0,` +
+		`"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"},` +
+		`{"id":2,"name":"s","required":false,"type":"string"},{"id":3,"name":"d","required":false,"type":"date"},` +
+		`{"id":4,"name":"ts","required":false,"type":"timestamp"},{"id":5,"name":"f","required":false,"type":"double"},` +
+		`{"id":6,"name":"n","required":false,"type":"int"}]}],"default-spec-id":0,"last-partition-id":1008,` +
+		`"partition-specs":[{"spec-id":0,"fields":[` +
+		`{"source-id":1,"field-id":1000,"name":"id_bucket","transform":"bucket[4]"},` +
+		`{"source-id":1,"field-id":1001,"name":"id_trunc","transform":"truncate[25]"},` +
+		`{"source-id":2,"field-id":1002,"name":"s_trunc","transform":"truncate[2]"},` +
+		`{"source-id":3,"field-id":1003,"name":"d_year","transform":"year"},` +
+		`{"source-id":3,"field-id":1004,"name":"d_month","transform":"month"},` +
+		`{"source-id":4,"field-id":1005,"name":"ts_day","transform":"day"},` +
+		`{"source-id":4,"field-id":1006,"name":"ts_hour","transform":"hour"},` +
+		`{"source-id":6,"field-id":1007,"name":"n","transform":"identity"},` +
+		`{"source-id":5,"field-id":1008,"name":"f_void","transform":"void"}]}],` +
+		`"default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}],"properties":{},"current-snapshot-id":-1}`
+	for name, body := range map[string]string{"v1.metadata.json": meta, "version-hint.text": "1"} {
+		if err := os.WriteFile(filepath.Join(dir, "metadata", name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// TestSinkIcebergPartitioned (step 570): appends to a table partitioned by every
+// transform read as the rows written, and a filter on each row's id finds it, so the
+// partition values written are those the pruner, held to pyiceberg's partitions by
+// step 565, reads; an overwrite of the table reads as its rows, the snapshot before as
+// the rows it replaced.
+func TestSinkIcebergPartitioned(t *testing.T) {
+	ctx := t.Context()
+	loc := partitionedTable(t)
+	for _, r := range [][2]int{{0, 40}, {40, 60}} {
+		if err := sparkRows(r[0], r[1]).SinkIceberg(ctx, loc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(_ *ursus.LazyFrame, opts ...ursus.IcebergOption) *ursus.DataFrame {
+		t.Helper()
+		lf, err := ursus.ScanIceberg(ctx, loc, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		df, err := lf.Sort(ursus.Asc(ursus.Col("id"))).Collect(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return df
+	}
+	want := func(lo, hi int) *ursus.DataFrame {
+		t.Helper()
+		df, err := sparkRows(lo, hi).Collect(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return df
+	}
+	ursustest.AssertFrameEqual(t, read(nil), want(0, 60))
+	for k := range int64(60) {
+		lf, err := ursus.ScanIceberg(ctx, loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		df, err := lf.Filter(ursus.Col("id").Eq(k)).Collect(ctx)
+		if err != nil || df.Height() != 1 {
+			t.Fatalf("id == %d: %v rows, %v", k, df, err)
+		}
+	}
+	if err := sparkRows(100, 110).SinkIceberg(ctx, loc, ursus.WithIcebergOverwrite()); err != nil {
+		t.Fatal(err)
+	}
+	ursustest.AssertFrameEqual(t, read(nil), want(100, 110))
+	b, err := os.ReadFile(filepath.Join(loc, "metadata", "v4.metadata.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta struct {
+		Snapshots []struct {
+			ID int64 `json:"snapshot-id"`
+		} `json:"snapshots"`
+	}
+	if err := json.Unmarshal(b, &meta); err != nil || len(meta.Snapshots) != 3 {
+		t.Fatalf("v4.metadata.json: %v, %d snapshots", err, len(meta.Snapshots))
+	}
+	ursustest.AssertFrameEqual(t, read(nil, ursus.WithIcebergSnapshot(meta.Snapshots[1].ID)), want(0, 60))
 }

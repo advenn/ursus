@@ -62,11 +62,36 @@ type Write struct {
 	Columns []string
 	Types   []dtype.DataType
 	IDs     []int32
-	// DataPath is the local path the data file is to be written to.
+	// DataPath is the local path the data file of an unpartitioned table is to be
+	// written to; a partitioned table's files are named by NewFile.
 	DataPath string
 	// Overwrite replaces the table's rows with the written ones (step 569).
 	Overwrite bool
 	dataURI   string
+
+	part   []partField // the spec it partitions by, none for an unpartitioned table
+	specID int
+	files  []dataFile // the data files written, each of its partition's values
+}
+
+// dataFile is a data file a write makes: its local path, its URI as the table's
+// location names it, and its partition's values in the spec's order.
+type dataFile struct {
+	path, uri string
+	values    []any
+}
+
+// NewFile is the local path of a new data file of the partition of values, in the
+// spec's order, under its directory of data/: made, and registered for Commit.
+func (w *Write) NewFile(values []any) (string, error) {
+	name := fmt.Sprintf("00000-%d-%s.parquet", len(w.files), newUUID())
+	rel := "data/" + w.partitionPath(values) + "/" + name
+	path := filepath.Join(w.dir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", uerr.Wrap(err, uerr.KindIO, "sink_iceberg", "making a partition's directory")
+	}
+	w.files = append(w.files, dataFile{path: path, uri: strings.TrimSuffix(w.loc, "/") + "/" + rel, values: values})
+	return path, nil
 }
 
 var versionFile = regexp.MustCompile(`^v(\d+)\.metadata\.json$`)
@@ -93,10 +118,13 @@ func PlanWrite(ctx context.Context, location string, s *dtype.Schema) (*Write, e
 	} else if err := w.existing(filepath.Join(dir, "metadata", fmt.Sprintf("v%d.metadata.json", version)), version, s); err != nil {
 		return nil, err
 	}
-	name := fmt.Sprintf("00000-0-%s.parquet", newUUID())
-	w.DataPath = filepath.Join(dir, "data", name)
-	w.dataURI = strings.TrimSuffix(w.loc, "/") + "/data/" + name
-	for _, d := range []string{filepath.Dir(w.DataPath), filepath.Join(dir, "metadata")} {
+	if !w.Partitioned() {
+		name := fmt.Sprintf("00000-0-%s.parquet", newUUID())
+		w.DataPath = filepath.Join(dir, "data", name)
+		w.dataURI = strings.TrimSuffix(w.loc, "/") + "/data/" + name
+		w.files = []dataFile{{path: w.DataPath, uri: w.dataURI}}
+	}
+	for _, d := range []string{filepath.Join(dir, "data"), filepath.Join(dir, "metadata")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, uerr.Wrap(err, uerr.KindIO, "sink_iceberg", "making the table's directories")
 		}
@@ -241,9 +269,15 @@ func (w *Write) existing(path string, version int, s *dtype.Schema) error {
 			Hint("ursus writes to tables of format version 2")
 	}
 	spec, ok := t.spec(nil)
-	if !ok || len(spec) > 0 {
-		return uerr.New(uerr.KindUnsupported, "sink_iceberg", "%s is partitioned", path).
-			Hint("writing to a partitioned table is to come in a 0.9.x release")
+	if !ok {
+		return uerr.New(uerr.KindValue, "sink_iceberg", "%s names a default partition spec it does not hold", path)
+	}
+	if t.Meta.DefaultSpecID != nil {
+		w.specID = *t.Meta.DefaultSpecID
+	}
+	specJSON, _ := json.Marshal(spec)
+	if len(spec) == 0 {
+		specJSON = []byte("[]")
 	}
 	sch, err := t.schema(nil)
 	if err != nil {
@@ -254,7 +288,7 @@ func (w *Write) existing(path string, version int, s *dtype.Schema) error {
 	if err := dec.Decode(&w.meta); err != nil {
 		return uerr.Wrap(err, uerr.KindValue, "sink_iceberg", "%s is not a table's metadata", path)
 	}
-	w.loc, w.version, w.schema, w.specJSON = t.Meta.Location, version, sch, "[]"
+	w.loc, w.version, w.schema, w.specJSON = t.Meta.Location, version, sch, string(specJSON)
 	if w.loc == "" {
 		w.loc = w.dir
 	}
@@ -290,7 +324,8 @@ func (w *Write) existing(path string, version int, s *dtype.Schema) error {
 			return uerr.New(uerr.KindSchema, "sink_iceberg", "the frame has no column %q, which the table requires", f.Name)
 		}
 	}
-	return nil
+	w.part, err = partFields(spec, sch, w.Columns)
+	return err
 }
 
 // widens reports whether a column of type from is written to one of type to without
@@ -320,19 +355,28 @@ func (w *Write) Commit(ctx context.Context) (err error) {
 	var written []string
 	defer func() {
 		if err != nil {
-			os.Remove(w.DataPath)
+			for _, f := range w.files {
+				os.Remove(f.path)
+			}
 			for _, p := range written {
 				os.Remove(p)
 			}
 		}
 	}()
-	m, err := dataMetrics(w.DataPath, w)
-	if err != nil {
-		return err
+	var ms []map[string]any
+	var rows, size int64
+	for _, f := range w.files {
+		m, err := dataMetrics(f, w)
+		if err != nil {
+			return err
+		}
+		if n := m["record_count"].(int64); n == 0 {
+			os.Remove(f.path)
+		} else {
+			ms, rows, size = append(ms, m), rows+n, size+m["file_size_in_bytes"].(int64)
+		}
 	}
-	rows := m["record_count"].(int64)
 	if rows == 0 {
-		os.Remove(w.DataPath)
 		if !w.Overwrite || numberOf(w.meta["current-snapshot-id"]) <= 0 {
 			if !w.created {
 				return nil
@@ -356,18 +400,18 @@ func (w *Write) Commit(ctx context.Context) (err error) {
 		return err
 	}
 	if rows > 0 {
-		manifestPath, manifestLen, err := w.writeManifest(snapID, m)
+		manifestPath, manifestLen, err := w.writeManifest(snapID, ms)
 		if err != nil {
 			return err
 		}
 		written = append(written, manifestPath)
-		ch.addedFiles, ch.addedRows, ch.addedSize = 1, rows, m["file_size_in_bytes"].(int64)
+		ch.addedFiles, ch.addedRows, ch.addedSize = int64(len(ms)), rows, size
 		entries = append(entries, map[string]any{
-			"manifest_path": w.uriOf(manifestPath), "manifest_length": manifestLen, "partition_spec_id": int32(0),
+			"manifest_path": w.uriOf(manifestPath), "manifest_length": manifestLen, "partition_spec_id": int32(w.specID),
 			"content": int32(0), "sequence_number": seq, "min_sequence_number": seq, "added_snapshot_id": snapID,
-			"added_files_count": int32(1), "existing_files_count": int32(0), "deleted_files_count": int32(0),
+			"added_files_count": int32(len(ms)), "existing_files_count": int32(0), "deleted_files_count": int32(0),
 			"added_rows_count": rows, "existing_rows_count": int64(0), "deleted_rows_count": int64(0),
-			"partitions": []any{}, "key_metadata": nil,
+			"partitions": w.summaries(), "key_metadata": nil,
 		})
 	}
 	listPath := filepath.Join(w.dir, "metadata", fmt.Sprintf("snap-%d-1-%s.avro", snapID, newUUID()))
@@ -393,9 +437,10 @@ func (w *Write) deletedManifests(ctx context.Context, snapID, seq int64, ch *cha
 	var dataRows, deleteRows int64
 	for _, pm := range parents {
 		path := pm["manifest_path"].(string)
-		if pm["partition_spec_id"].(int32) != 0 {
+		if pm["partition_spec_id"].(int32) != int32(w.specID) {
 			return nil, nil, uerr.New(uerr.KindUnsupported, "sink_iceberg",
-				"%s is of partition spec %d; ursus overwrites a table of one unpartitioned spec", path, pm["partition_spec_id"])
+				"%s is of partition spec %d, and the table's is %d; ursus overwrites a table of one spec",
+				path, pm["partition_spec_id"], w.specID)
 		}
 		recs, err := readAvro(ctx, path)
 		if err != nil {
@@ -421,6 +466,15 @@ func (w *Write) deletedManifests(ctx context.Context, snapID, seq int64, ch *cha
 					if err != nil {
 						return notManifest(path, err.Error())
 					}
+					part, _ := file["partition"].(map[string]any)
+					if len(part) > len(w.part) {
+						return notManifest(path, "partitions of the table's spec")
+					}
+					vals := make([]any, len(w.part))
+					for j, p := range w.part {
+						vals[j] = part[p.Name]
+					}
+					file["partition"] = w.partitionRecord(vals)
 					// A sequence number of none is the manifest's, as a reader inherits it.
 					inherit := func(a arrow.Array) int64 {
 						if a != nil && !a.IsNull(i) {
@@ -456,17 +510,17 @@ func (w *Write) deletedManifests(ctx context.Context, snapID, seq int64, ch *cha
 			continue
 		}
 		path := filepath.Join(w.dir, "metadata", newUUID()+"-m0.avro")
-		n, err := writeAvro(path, manifestEntrySchema, w.manifestMeta(k.name), k.entries)
+		n, err := writeAvro(path, w.entrySchema(), w.manifestMeta(k.name), k.entries)
 		if err != nil {
 			return nil, paths, err
 		}
 		paths = append(paths, path)
 		out = append(out, map[string]any{
-			"manifest_path": w.uriOf(path), "manifest_length": n, "partition_spec_id": int32(0),
+			"manifest_path": w.uriOf(path), "manifest_length": n, "partition_spec_id": int32(w.specID),
 			"content": k.content, "sequence_number": seq, "min_sequence_number": seq, "added_snapshot_id": snapID,
 			"added_files_count": int32(0), "existing_files_count": int32(0), "deleted_files_count": int32(len(k.entries)),
 			"added_rows_count": int64(0), "existing_rows_count": int64(0), "deleted_rows_count": k.rows,
-			"partitions": []any{}, "key_metadata": nil,
+			"partitions": w.summaries(), "key_metadata": nil,
 		})
 	}
 	return out, paths, nil
@@ -504,11 +558,9 @@ func dataFileRecord(st *array.Struct, i int) (map[string]any, error) {
 	if _, ok := rec["record_count"].(int64); !ok {
 		return nil, errors.New("a long record count")
 	}
-	part, _ := rec["partition"].(map[string]any)
-	if len(part) > 0 {
-		return nil, errors.New("an unpartitioned data file")
+	if _, ok := rec["partition"].(map[string]any); !ok {
+		rec["partition"] = map[string]any{}
 	}
-	rec["partition"] = map[string]any{}
 	return rec, nil
 }
 
@@ -618,7 +670,8 @@ func numberOf(v any) int64 {
 // its record count and size, and each column's sizes, value and null counts, and
 // bounds in Iceberg's single-value serialization, a string's or binary's truncated
 // to 16 characters or bytes, the upper one rounded up.
-func dataMetrics(path string, w *Write) (map[string]any, error) {
+func dataMetrics(f dataFile, w *Write) (map[string]any, error) {
+	path := f.path
 	st, err := os.Stat(path)
 	if err != nil {
 		return nil, uerr.Wrap(err, uerr.KindIO, "sink_iceberg", "the data file")
@@ -692,7 +745,7 @@ func dataMetrics(path string, w *Write) (map[string]any, error) {
 		}
 	}
 	return map[string]any{
-		"content": int32(0), "file_path": w.dataURI, "file_format": "PARQUET", "partition": map[string]any{},
+		"content": int32(0), "file_path": f.uri, "file_format": "PARQUET", "partition": w.partitionRecord(f.values),
 		"record_count": md.NumRows, "file_size_in_bytes": st.Size(), "column_sizes": sizes,
 		"value_counts": values, "null_value_counts": nulls, "nan_value_counts": nil,
 		"lower_bounds": lowers, "upper_bounds": uppers, "key_metadata": nil, "split_offsets": nil,
@@ -903,14 +956,27 @@ func writeAvro(path, schema string, meta map[string]string, records []map[string
 	return n, nil
 }
 
-// writeManifest writes the manifest of the data file of metrics m, added by snapshot
-// snapID, its sequence number inherited from the manifest list's.
-func (w *Write) writeManifest(snapID int64, m map[string]any) (string, int64, error) {
+// writeManifest writes the manifest of the data files of metrics ms, added by
+// snapshot snapID, their sequence number inherited from the manifest list's.
+func (w *Write) writeManifest(snapID int64, ms []map[string]any) (string, int64, error) {
 	path := filepath.Join(w.dir, "metadata", newUUID()+"-m0.avro")
-	entry := map[string]any{"status": int32(1), "snapshot_id": snapID, "sequence_number": nil,
-		"file_sequence_number": nil, "data_file": m}
-	n, err := writeAvro(path, manifestEntrySchema, w.manifestMeta("data"), []map[string]any{entry})
+	entries := make([]map[string]any, len(ms))
+	for i, m := range ms {
+		entries[i] = map[string]any{"status": int32(1), "snapshot_id": snapID, "sequence_number": nil,
+			"file_sequence_number": nil, "data_file": m}
+	}
+	n, err := writeAvro(path, w.entrySchema(), w.manifestMeta("data"), entries)
 	return path, n, err
+}
+
+// summaries is a manifest list entry's partition summaries: none for a partitioned
+// table's, which a reader takes as no pruning of the manifest; an empty list for an
+// unpartitioned one's.
+func (w *Write) summaries() any {
+	if w.Partitioned() {
+		return nil
+	}
+	return []any{}
 }
 
 // manifestMeta is the header metadata of a manifest of the table's, of content data
@@ -919,7 +985,7 @@ func (w *Write) manifestMeta(content string) map[string]string {
 	sch, _ := json.Marshal(schemaJSON(w.schema))
 	return map[string]string{
 		"schema": string(sch), "schema-id": strconv.Itoa(w.schema.ID), "partition-spec": w.specJSON,
-		"partition-spec-id": "0", "format-version": "2", "content": content,
+		"partition-spec-id": strconv.Itoa(w.specID), "format-version": "2", "content": content,
 	}
 }
 

@@ -57,6 +57,7 @@ def session(wh: pathlib.Path) -> SparkSession:
              .config("spark.sql.catalog.local.cache-enabled", "false")
              .config("spark.sql.shuffle.partitions", "2")
              .config("spark.ui.enabled", "false")
+             .config("spark.sql.session.timeZone", "UTC")
              .getOrCreate())
 
 
@@ -181,7 +182,19 @@ def main(argv: list[str]) -> int:
             for i in range(30)}
     append("spark_made_v2", cols, list(want.values()))
     done("spark_made_v2", cols, want)
-    (out / "sink.json").write_text(json.dumps({"db": str(wh / "db"), "spark_made": cases[-1]}, indent=1))
+    spark_made = cases[-1]
+    # spark_parts_v2 and spark_hours_v2 (step 570): tables Spark made partitioned by
+    # every transform, which TestIcebergSinkForSpark appends to, and whose partition
+    # values iceberg_check_writes.py holds by filtered reads.
+    partitioned = {}
+    for table, part in (("spark_parts_v2", "bucket(4, id), truncate(2, s), years(d), days(ts)"),
+                        ("spark_hours_v2", "months(d), hours(ts), n")):
+        create(table, cols, "'format-version'='2', 'write.spark.fanout.enabled'='true'", part)
+        append(table, cols, list(want.values()))
+        done(table, cols, want)
+        partitioned[table] = cases[-1]
+    (out / "sink.json").write_text(json.dumps({"db": str(wh / "db"), "spark_made": spark_made,
+                                                "partitioned": partitioned}, indent=1))
 
     (out / "cases.json").write_text(json.dumps(cases, indent=1))
     print(f"{len(cases)} tables under {out}")
