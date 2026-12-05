@@ -1984,6 +1984,13 @@ reaching them. Columns are matched to the files by field ID, so a table whose sc
 has evolved reads as Iceberg reads it: a renamed or reordered column under its new
 name, a column added later null in older files, a dropped one not at all, an int
 promoted to a long and a float to a double widened.</p>
+<p>A filter skips the data files whose manifest entries rule it out, before any is
+opened: by their partition values, under the identity, bucket, truncate, year, month,
+day and hour transforms, and by the bounds and null counts the manifest keeps of each
+column. On a table partitioned by <code>month(day)</code>,
+<code>Filter(Col("day").Eq(Lit(t).Cast(Date)))</code> opens only the files of t's month. A date or
+time literal prunes when it is cast to the column's own type, as it does for
+<code>ScanParquet</code>.</p>
 <p>Not yet: a snapshot with delete files is refused, as are data files in Avro or ORC and
 tables in object storage; a field nested in a struct, list or map is matched by name.</p>
 <h2 id="from-object-storage">From object storage<a class="headerlink" href="#from-object-storage" title="Permanent link">&para;</a></h2>
