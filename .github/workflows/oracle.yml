@@ -109,7 +109,7 @@ jobs:
       - name: pyiceberg writes tables
         run: python -m bench.scripts.oracle.iceberg_tables "${{ runner.temp }}/iceberg"
 
-      - name: ursus reads each table as pyiceberg does
+      - name: ursus reads each table as pyiceberg does, and prunes its files soundly
         env:
           URSUS_ICEBERG_DIR: ${{ runner.temp }}/iceberg
-        run: go test -count=1 -run '^TestIcebergTablesForPyiceberg$' .
+        run: go test -count=1 -v -run '^TestIceberg(Tables|Pruning)ForPyiceberg$' .

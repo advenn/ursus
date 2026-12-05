@@ -9,6 +9,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/avro"
 
+	"github.com/advenn/ursus/internal/source/parquet"
 	"github.com/advenn/ursus/internal/uerr"
 )
 
@@ -22,10 +23,27 @@ import (
 // scan that passed them over would return rows the table has deleted. A data file of
 // another format than Parquet is refused too.
 
-// DataFiles is the paths of the Parquet files snapshot s of t holds, in its
-// manifests' order.
-func (t *Table) DataFiles(ctx context.Context, s *Snapshot) ([]string, error) {
-	manifests := s.Manifests
+// DataFile is a data file a snapshot holds, with what its manifest entry says of its
+// columns (step 565): their bounds and null counts, and its partition values.
+type DataFile struct {
+	Path  string
+	Facts map[string]parquet.ColumnFacts
+}
+
+// manifestRef is a manifest a snapshot holds, and the ID of the partition spec its
+// files were written under, nil where the manifest list does not say.
+type manifestRef struct {
+	path   string
+	specID *int
+}
+
+// DataFiles is the Parquet files snapshot s of t holds, in its manifests' order, each
+// with its facts by the column names of schema sch, the schema the scan reads.
+func (t *Table) DataFiles(ctx context.Context, s *Snapshot, sch *Schema) ([]DataFile, error) {
+	var manifests []manifestRef
+	for _, m := range s.Manifests {
+		manifests = append(manifests, manifestRef{path: m})
+	}
 	if s.ManifestList != "" {
 		recs, err := readAvro(ctx, s.ManifestList)
 		if err != nil {
@@ -34,7 +52,7 @@ func (t *Table) DataFiles(ctx context.Context, s *Snapshot) ([]string, error) {
 		defer release(recs)
 		manifests = nil
 		for _, rec := range recs {
-			paths, content := column(rec, "manifest_path"), column(rec, "content")
+			paths, content, specs := column(rec, "manifest_path"), column(rec, "content"), column(rec, "partition_spec_id")
 			if paths == nil {
 				return nil, notManifest(s.ManifestList, "manifest_path")
 			}
@@ -45,55 +63,73 @@ func (t *Table) DataFiles(ctx context.Context, s *Snapshot) ([]string, error) {
 				case c != 0:
 					return nil, deletes(t.Path)
 				}
-				manifests = append(manifests, paths.ValueStr(i))
+				ref := manifestRef{path: paths.ValueStr(i)}
+				if specs != nil && !specs.IsNull(i) {
+					if id := intAt(specs, i); id >= 0 {
+						v := int(id)
+						ref.specID = &v
+					}
+				}
+				manifests = append(manifests, ref)
 			}
 		}
 	}
-	var files []string
+	cols := columnsOf(sch)
+	var files []DataFile
 	for _, m := range manifests {
-		recs, err := readAvro(ctx, m)
+		spec, ok := t.spec(m.specID)
+		if !ok {
+			spec = nil
+		}
+		recs, err := readAvro(ctx, m.path)
 		if err != nil {
 			return nil, err
 		}
-		for _, rec := range recs {
-			status, df := column(rec, "status"), column(rec, "data_file")
-			st, ok := df.(*array.Struct)
-			if status == nil || !ok {
-				release(recs)
-				return nil, notManifest(m, "status and data_file")
-			}
-			path, format, content := field(st, "file_path"), field(st, "file_format"), field(st, "content")
-			if path == nil || format == nil {
-				release(recs)
-				return nil, notManifest(m, "data_file.file_path and file_format")
-			}
-			for i := range int(rec.NumRows()) {
-				st, c := intAt(status, i), intAt(content, i)
-				if st < 0 || c < 0 {
-					release(recs)
-					return nil, notManifest(m, "an integer status and content")
-				}
-				if st == 2 {
-					continue // deleted from the table by this snapshot
-				}
-				if c != 0 {
-					release(recs)
-					return nil, deletes(t.Path)
-				}
-				if f := format.ValueStr(i); !strings.EqualFold(f, "parquet") {
-					release(recs)
-					return nil, uerr.New(uerr.KindUnsupported, "scan_iceberg",
-						"%s is a %s file; ursus reads an Iceberg table's Parquet files", path.ValueStr(i), f)
-				}
-				p, err := LocalPath(path.ValueStr(i))
-				if err != nil {
-					release(recs)
-					return nil, err
-				}
-				files = append(files, p)
-			}
-		}
+		got, err := manifestFiles(t, m.path, recs, cols, spec)
 		release(recs)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, got...)
+	}
+	return files, nil
+}
+
+// manifestFiles is the live data files of manifest path's records, with their facts.
+func manifestFiles(t *Table, path string, recs []arrow.RecordBatch, cols map[int32]tableCol,
+	spec []PartitionField) ([]DataFile, error) {
+	var files []DataFile
+	for _, rec := range recs {
+		status, df := column(rec, "status"), column(rec, "data_file")
+		st, ok := df.(*array.Struct)
+		if status == nil || !ok {
+			return nil, notManifest(path, "status and data_file")
+		}
+		fpath, format, content := field(st, "file_path"), field(st, "file_format"), field(st, "content")
+		if fpath == nil || format == nil {
+			return nil, notManifest(path, "data_file.file_path and file_format")
+		}
+		for i := range int(rec.NumRows()) {
+			stat, c := intAt(status, i), intAt(content, i)
+			if stat < 0 || c < 0 {
+				return nil, notManifest(path, "an integer status and content")
+			}
+			if stat == 2 {
+				continue // deleted from the table by this snapshot
+			}
+			if c != 0 {
+				return nil, deletes(t.Path)
+			}
+			if f := format.ValueStr(i); !strings.EqualFold(f, "parquet") {
+				return nil, uerr.New(uerr.KindUnsupported, "scan_iceberg",
+					"%s is a %s file; ursus reads an Iceberg table's Parquet files", fpath.ValueStr(i), f)
+			}
+			p, err := LocalPath(fpath.ValueStr(i))
+			if err != nil {
+				return nil, err
+			}
+			files = append(files, DataFile{Path: p, Facts: factsOf(st, i, cols, spec)})
+		}
 	}
 	return files, nil
 }

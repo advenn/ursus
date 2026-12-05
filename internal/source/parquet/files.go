@@ -273,10 +273,32 @@ func (s *Source) nextKept(ctx context.Context, k int, full *dtype.Schema, preds 
 
 // keepFile reports whether file k may hold a row every conjunct of preds that reads
 // partition columns or the path alone keeps, judged on the file's values of them by
-// eval: one that keeps no row of them rules the file out before it is opened.
+// eval: one that keeps no row of them rules the file out before it is opened. Where
+// Options.FileFacts gives the file's facts, a conjunct they rule out does too.
 func (s *Source) keepFile(ctx context.Context, k int, full *dtype.Schema, preds []expr.Node,
 	eval func(context.Context, expr.Node, *data.Batch) (*data.Column, error)) (bool, error) {
-	if s.consts == nil || eval == nil || !s.opts.Prune {
+	if !s.opts.Prune {
+		return true, nil
+	}
+	if s.opts.FileFacts != nil {
+		if facts := s.opts.FileFacts(k); facts != nil {
+			for _, p := range conjuncts(preds) {
+				if !factsMayMatch(p, full, facts) {
+					s.statsMu.Lock()
+					s.filesSkipped++
+					s.statsMu.Unlock()
+					return false, nil
+				}
+			}
+		}
+		if s.consts == nil || eval == nil {
+			s.statsMu.Lock()
+			s.filesRead++
+			s.statsMu.Unlock()
+			return true, nil
+		}
+	}
+	if s.consts == nil || eval == nil {
 		return true, nil
 	}
 	keep := true

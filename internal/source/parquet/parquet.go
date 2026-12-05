@@ -34,6 +34,11 @@ type Options struct {
 
 	// Evolve is how files whose columns differ are read as one (step 348).
 	Evolve Evolution
+
+	// FileFacts, where set, is what is known of file k's columns before it is opened,
+	// by column name, or nil for nothing (step 565): a file whose facts rule out a
+	// conjunct of the filter is not opened, as Prune allows.
+	FileFacts func(k int) map[string]ColumnFacts
 }
 
 // Evolution is how files whose columns differ are read as one, as Polars'
@@ -175,8 +180,9 @@ func (s *Source) RowGroupStats() (read, skipped int) {
 	return s.read, s.skipped
 }
 
-// FileStats reports how many files were read and how many their partition values
-// ruled out, across every reader opened from this source.
+// FileStats reports how many files were read and how many their partition values,
+// or their facts (Options.FileFacts), ruled out, across every reader opened from this
+// source.
 func (s *Source) FileStats() (read, skipped int) {
 	s.statsMu.Lock()
 	defer s.statsMu.Unlock()
