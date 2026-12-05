@@ -43,6 +43,52 @@ type Metadata struct {
 	CurrentSnapshotID *int64            `json:"current-snapshot-id"`
 	Snapshots         []Snapshot        `json:"snapshots"`
 	SnapshotLog       []SnapshotLogItem `json:"snapshot-log"`
+	DefaultSpecID     *int              `json:"default-spec-id"`
+	PartitionSpecs    []PartitionSpec   `json:"partition-specs"`
+	PartitionSpec     []PartitionField  `json:"partition-spec"` // format v1's one spec
+}
+
+// PartitionSpec is one of a table's partition specs.
+type PartitionSpec struct {
+	ID     int              `json:"spec-id"`
+	Fields []PartitionField `json:"fields"`
+}
+
+// PartitionField is a field of a partition spec: a transform of a source column.
+type PartitionField struct {
+	SourceID  int32  `json:"source-id"`
+	FieldID   int32  `json:"field-id"`
+	Name      string `json:"name"`
+	Transform string `json:"transform"`
+}
+
+// spec is the fields of the table's partition spec of ID id, or of its default one
+// where id is nil; ok is false where it holds no such spec, or, with id nil, where it
+// holds more than one and names none its default: a manifest's files are then read
+// with no partition values.
+func (t *Table) spec(id *int) (fields []PartitionField, ok bool) {
+	m := &t.Meta
+	if id == nil {
+		if m.DefaultSpecID == nil {
+			switch {
+			case len(m.PartitionSpecs) == 1:
+				return m.PartitionSpecs[0].Fields, true
+			case len(m.PartitionSpecs) == 0:
+				return m.PartitionSpec, true
+			}
+			return nil, false
+		}
+		id = m.DefaultSpecID
+	}
+	for _, s := range m.PartitionSpecs {
+		if s.ID == *id {
+			return s.Fields, true
+		}
+	}
+	if len(m.PartitionSpecs) == 0 && *id == 0 {
+		return m.PartitionSpec, true
+	}
+	return nil, false
 }
 
 // Snapshot is one of a table's snapshots.

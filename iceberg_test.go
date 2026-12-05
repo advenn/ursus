@@ -9,12 +9,16 @@ package ursus_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/advenn/ursus"
+	"github.com/advenn/ursus/internal/plan"
+	"github.com/advenn/ursus/internal/source/parquet"
 	"github.com/advenn/ursus/ursustest"
 )
 
@@ -153,6 +157,138 @@ func TestScanIcebergIsRefused(t *testing.T) {
 		_, err := ursus.ScanIceberg(ctx, c.location, c.opts...)
 		if !errors.Is(err, c.is) {
 			t.Errorf("%s: %v, not a refusal of the kind %v", c.what, err, c.is)
+		}
+	}
+}
+
+// TestIcebergPruningForPyiceberg (step 565, I3): on the tables iceberg_tables.py
+// wrote, each filter's answer is the same filter's over the table read whole, a
+// differential as step 71's is for Parquet's statistics; and a filter marked skip
+// rules out at least one data file by its manifest entry, its partition values or its
+// columns' bounds and null counts, so the differential is not of a pruner that never
+// prunes. Without URSUS_ICEBERG_DIR nothing runs.
+func TestIcebergPruningForPyiceberg(t *testing.T) {
+	dir := os.Getenv("URSUS_ICEBERG_DIR")
+	if dir == "" {
+		t.Skip("URSUS_ICEBERG_DIR names no directory; the oracle workflow's nested job sets it")
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Name  string `json:"name"`
+		Table string `json:"table"`
+	}
+	if err := json.Unmarshal(b, &cases); err != nil {
+		t.Fatal(err)
+	}
+	tables := map[string]string{}
+	for _, c := range cases {
+		if name, ok := strings.CutSuffix(c.Name, "_current"); ok {
+			tables[name] = c.Table
+		}
+	}
+
+	c := ursus.Col
+	date := func(y, m, d int) ursus.Expr {
+		return ursus.Lit(time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.UTC)).Cast(ursus.Date)
+	}
+	instant := func(dt ursus.DataType, y, m, d, h, mi int) ursus.Expr {
+		return ursus.Lit(time.Date(y, time.Month(m), d, h, mi, 0, 0, time.UTC)).Cast(dt)
+	}
+	naive, utc := ursus.Datetime(ursus.Micro, ""), ursus.Datetime(ursus.Micro, "UTC")
+	type filter struct {
+		name string
+		e    ursus.Expr
+		skip bool
+	}
+	byTable := map[string][]filter{
+		"prune_v2": {
+			{"truncate: id == 0", c("id").Eq(int64(0)), true},
+			{"truncate: id == 17", c("id").Eq(int64(17)), true},
+			{"truncate: id == 64", c("id").Eq(int64(64)), true},
+			{"truncate: id == 119", c("id").Eq(int64(119)), true},
+			{"truncate: id < 25", c("id").Lt(int64(25)), true},
+			{"truncate: id >= 100", c("id").Ge(int64(100)), true},
+			{"id > 200", c("id").Gt(int64(200)), true},
+			{"truncate: s == db037", c("s").Eq("db037"), true},
+			{"truncate: s < c", c("s").Lt("c"), true},
+			{"truncate: s in", c("s").IsIn("ab007", "ga064"), true},
+			{"month: d >= 2027-03-01", c("d").Ge(date(2027, 3, 1)), true},
+			{"month: d == 2026-04-11", c("d").Eq(date(2026, 4, 11)), true},
+			{"day: ts < 2026-03-05", c("ts").Lt(instant(naive, 2026, 3, 5, 0, 0)), true},
+			{"day: ts == 2026-03-15 14:00", c("ts").Eq(instant(naive, 2026, 3, 15, 14, 0)), true},
+			{"bounds: v > 250", c("v").Gt(250.0), true},
+			{"bounds: v <= 15", c("v").Le(15.0), true},
+			{"nulls: n is null", c("n").IsNull(), true},
+			{"nulls: n is not null", c("n").IsNotNull(), true},
+			{"n is null or id == 5", c("n").IsNull().Or(c("id").Eq(int64(5))), true},
+			{"v != 1", c("v").Ne(1.0), false},
+			{"s != db037", c("s").Ne("db037"), false},
+		},
+		"prunetime_v2": {
+			{"year: d < 2022-01-01", c("d").Lt(date(2022, 1, 1)), true},
+			{"year: d == 2021-03-26", c("d").Eq(date(2021, 3, 26)), true},
+			{"hour: ts >= 2026-06-02 12:00", c("ts").Ge(instant(utc, 2026, 6, 2, 12, 0)), true},
+			{"hour: ts == 2026-06-01 10:50", c("ts").Eq(instant(utc, 2026, 6, 1, 10, 50)), true},
+		},
+		"parts_v2": {
+			{"identity: kind == a", c("kind").Eq("a"), true},
+			{"identity: kind is null", c("kind").IsNull(), true},
+			{"identity: kind is not null", c("kind").IsNotNull(), true},
+			{"identity: kind in", c("kind").IsIn("a", "b"), true},
+			{"n > 45", c("n").Gt(int64(45)), false},
+		},
+		"evolve_v2": {
+			{"promoted int: a > 100000", c("a").Gt(int64(100_000)), true},
+			{"promoted float: f > 10", c("f").Gt(10.0), true},
+			{"added: x == y", c("x").Eq("y"), true},
+			{"re-added: label is not null", c("label").IsNotNull(), false},
+		},
+	}
+	// Every id the table holds, each in one bucket of pyiceberg's: a hash of ursus's
+	// that differed from pyiceberg-core's would skip the file holding it.
+	for id := int64(10); id < 90; id++ {
+		byTable["parts_v2"] = append(byTable["parts_v2"], filter{fmt.Sprintf("bucket: id == %d", id), c("id").Eq(id), true})
+	}
+
+	ctx := t.Context()
+	for table, filters := range byTable {
+		loc, ok := tables[table]
+		if !ok {
+			t.Fatalf("cases.json has no table %s", table)
+		}
+		whole, err := ursus.ScanIceberg(ctx, loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all, err := whole.Collect(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range filters {
+			t.Run(table+"/"+f.name, func(t *testing.T) {
+				lf, err := ursus.ScanIceberg(ctx, loc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				src := lf.Plan().(*plan.Scan).Src.(*parquet.Source)
+				got, err := lf.Filter(f.e).Sort(ursus.Asc(c("id"))).Collect(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, err := all.Lazy().Filter(f.e).Sort(ursus.Asc(c("id"))).Collect(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ursustest.AssertFrameEqual(t, got, want)
+				read, skipped := src.FileStats()
+				t.Logf("%d rows; %d files read, %d skipped", got.Height(), read, skipped)
+				if f.skip && skipped == 0 {
+					t.Errorf("no file skipped, %d read", read)
+				}
+			})
 		}
 	}
 }

@@ -86,7 +86,7 @@ var levels = map[string]int{
 	"internal/source/arrowsrc": 45, // + arrowin: an Arrow stream, copied a window at a time
 	"internal/source/ndjson":   45, // newline-delimited JSON, parsed a part a thread
 	"internal/source/sqlrows":  45, // + kernel: a database/sql result's rows, typed as Polars types them
-	"internal/source/iceberg":  45, // an Iceberg table's metadata and manifests, through arrow-go's arrow/avro
+	"internal/source/iceberg":  47, // + parquet: an Iceberg table's metadata and manifests, through arrow-go's arrow/avro, its files' facts
 
 	"internal/physical": 50, // + plan, kernel, data, source
 	"internal/exec":     60, // + physical, plan

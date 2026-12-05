@@ -204,6 +204,14 @@ has evolved reads as Iceberg reads it: a renamed or reordered column under its n
 name, a column added later null in older files, a dropped one not at all, an int
 promoted to a long and a float to a double widened.
 
+A filter skips the data files whose manifest entries rule it out, before any is
+opened: by their partition values, under the identity, bucket, truncate, year, month,
+day and hour transforms, and by the bounds and null counts the manifest keeps of each
+column. On a table partitioned by `month(day)`,
+`Filter(Col("day").Eq(Lit(t).Cast(Date)))` opens only the files of t's month. A date or
+time literal prunes when it is cast to the column's own type, as it does for
+`ScanParquet`.
+
 Not yet: a snapshot with delete files is refused, as are data files in Avro or ORC and
 tables in object storage; a field nested in a struct, list or map is matched by name.
 

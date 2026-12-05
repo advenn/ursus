@@ -19,7 +19,7 @@ Step numbers below point at those records.
 
 ## Unreleased — toward v0.9.0
 
-On master after v0.8.2: steps 554 to 564 so far, the first of v0.9's Parquet half
+On master after v0.8.2: steps 554 to 565 so far, the first of v0.9's Parquet half
 ([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
 
 ### Added
@@ -112,6 +112,11 @@ On master after v0.8.2: steps 554 to 564 so far, the first of v0.9's Parquet hal
   reordered, added and dropped columns read as Iceberg reads them, an int widened to
   a long and a float to a double. A snapshot with delete files, a data file in Avro
   or ORC, and a table in object storage are refused until a later step reads them.
+- **Iceberg data files pruned** (565): a filter on a table `ScanIceberg` reads skips
+  the data files their manifest entries rule out, before any is opened: by their
+  partition values, under the identity, bucket, truncate, year, month, day and hour
+  transforms, and by their columns' bounds and null counts. The Parquet source's
+  `Source.FileStats` counts them.
 
 With no option, the writer writes the same file as v0.8.2.
 

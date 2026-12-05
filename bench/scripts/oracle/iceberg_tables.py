@@ -15,7 +15,10 @@ The tables:
     current, at each earlier snapshot by ID, and as of the first's time;
   - types_v2: a column of each type Iceberg has but uuid and the v3 types;
   - parts_v2: partitioned by identity and bucket, appended to, rows deleted;
-  - empty_v2: created, never written.
+  - empty_v2: created, never written;
+  - prune_v2 and prunetime_v2 (step 565): partitioned by truncate, month and day, and
+    by year and hour, appended to in parts whose bounds and nulls differ, for
+    TestIcebergPruningForPyiceberg's filters.
 """
 
 from __future__ import annotations
@@ -31,7 +34,8 @@ import pyarrow.parquet as pq
 from pyiceberg.catalog.sql import SqlCatalog
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
-from pyiceberg.transforms import BucketTransform, IdentityTransform
+from pyiceberg.transforms import (BucketTransform, DayTransform, HourTransform, IdentityTransform, MonthTransform,
+                                  TruncateTransform, YearTransform)
 from pyiceberg.types import (BinaryType, BooleanType, DateType, DecimalType, DoubleType, FixedType, FloatType,
                              IntegerType, ListType, LongType, MapType, NestedField, StringType, StructType,
                              TimestampType, TimestamptzType, TimeType)
@@ -124,6 +128,35 @@ def main(argv: list[str]) -> int:
     empty = cat.create_table("ns.empty_v2", properties={"format-version": "2"}, schema=Schema(
         NestedField(1, "id", LongType(), required=False), NestedField(2, "s", StringType(), required=False)))
     want("empty_v2_current", empty)
+
+    prune = cat.create_table("ns.prune_v2", properties={"format-version": "2"}, schema=Schema(
+        NestedField(1, "id", LongType(), required=False), NestedField(2, "s", StringType(), required=False),
+        NestedField(3, "d", DateType(), required=False), NestedField(4, "ts", TimestampType(), required=False),
+        NestedField(5, "v", DoubleType(), required=False), NestedField(6, "n", IntegerType(), required=False)),
+        partition_spec=PartitionSpec(PartitionField(1, 1000, TruncateTransform(10), "id_trunc"),
+                                     PartitionField(2, 1001, TruncateTransform(2), "s_trunc"),
+                                     PartitionField(3, 1002, MonthTransform(), "d_month"),
+                                     PartitionField(4, 1003, DayTransform(), "ts_day")))
+    for j in range(4):
+        prune.append(pa.Table.from_pylist([{
+            "id": i, "s": chr(97 + (i // 10) % 26) + chr(97 + (i // 5) % 2) + f"{i:03d}",
+            "d": dt.date(2026, 1, 1) + dt.timedelta(days=i * 5),
+            "ts": dt.datetime(2026, 3, 1) + dt.timedelta(hours=i * 7),
+            "v": float(j * 100 + i % 30), "n": None if j == 1 else i,
+        } for i in range(30 * j, 30 * j + 30)], schema=prune.schema().as_arrow()))
+    want("prune_v2_current", prune)
+
+    ptime = cat.create_table("ns.prunetime_v2", properties={"format-version": "2"}, schema=Schema(
+        NestedField(1, "id", LongType(), required=False), NestedField(2, "d", DateType(), required=False),
+        NestedField(3, "ts", TimestamptzType(), required=False)),
+        partition_spec=PartitionSpec(PartitionField(2, 1000, YearTransform(), "d_year"),
+                                     PartitionField(3, 1001, HourTransform(), "ts_hour")))
+    for j in range(3):
+        ptime.append(pa.Table.from_pylist([{
+            "id": i, "d": dt.date(2020, 1, 1) + dt.timedelta(days=i * 45),
+            "ts": dt.datetime(2026, 6, 1, tzinfo=dt.timezone.utc) + dt.timedelta(minutes=i * 50),
+        } for i in range(20 * j, 20 * j + 20)], schema=ptime.schema().as_arrow()))
+    want("prunetime_v2_current", ptime)
 
     (out / "cases.json").write_text(json.dumps(cases, indent=1))
     print(f"{len(cases)} scans of {len({c['table'] for c in cases})} tables under {out}")

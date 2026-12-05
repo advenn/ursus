@@ -32,7 +32,10 @@ func WithIcebergAsOf(t time.Time) IcebergOption {
 // WithIcebergSnapshot or WithIcebergAsOf asks for. location is the table's directory,
 // whose metadata/ holds its metadata files, or one metadata file. The table's
 // metadata, snapshot and manifests are read now, under ctx; its data files are read
-// lazily, as ScanParquet reads files, every filter and projection reaching them.
+// lazily, as ScanParquet reads files, every filter and projection reaching them. A
+// filter skips the data files their manifest entries rule out, before any is opened:
+// by their partition values, under the identity, bucket, truncate, year, month, day
+// and hour transforms, and by their columns' bounds and null counts.
 //
 // Columns are matched to the data files by field ID, as Iceberg matches them, so a
 // table whose schema has evolved reads in the snapshot's schema: a column renamed or
@@ -64,9 +67,9 @@ func ScanIceberg(ctx context.Context, location string, opts ...IcebergOption) (*
 	if err != nil {
 		return nil, err
 	}
-	var files []string
+	var files []iceberg.DataFile
 	if snap != nil {
-		if files, err = t.DataFiles(ctx, snap); err != nil {
+		if files, err = t.DataFiles(ctx, snap, sch); err != nil {
 			return nil, err
 		}
 	}
@@ -74,14 +77,18 @@ func ScanIceberg(ctx context.Context, location string, opts ...IcebergOption) (*
 		return emptyFrame(schema), nil
 	}
 	opens := make([]parquet.Opener, len(files))
+	names := make([]string, len(files))
 	for i, f := range files {
-		opens[i] = fileOpener(f)
+		opens[i], names[i] = fileOpener(f.Path), f.Path
 	}
 	o := parquet.DefaultOptions()
 	o.Evolve = parquet.Evolution{Schema: schema, InsertMissing: true, IgnoreExtra: true,
 		UpcastInts: true, UpcastFloats: true, ByFieldID: byID}
+	// A filter skips the files their manifest entries rule out (step 565): by their
+	// partition values and their columns' bounds and null counts.
+	o.FileFacts = func(k int) map[string]parquet.ColumnFacts { return files[k].Facts }
 	desc := "iceberg table " + location
-	return scan(parquet.NewNamed(opens, files, desc, o)), nil
+	return scan(parquet.NewNamed(opens, names, desc, o)), nil
 }
 
 // emptyFrame is a frame of no rows and schema s: a table with no snapshot yet, or a
