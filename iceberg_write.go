@@ -20,9 +20,21 @@ var ErrIcebergCommitConflict = iceberg.ErrCommitConflict
 // IcebergSinkOption configures SinkIceberg. New in 0.9.1.
 type IcebergSinkOption func(*icebergSinkCfg)
 
-type icebergSinkCfg struct{}
+type icebergSinkCfg struct {
+	overwrite bool
+}
 
-// SinkIceberg runs the query and appends its rows to the Apache Iceberg table at
+// WithIcebergOverwrite replaces the table's rows with the query's, as Polars'
+// write_iceberg mode="overwrite": its snapshot holds the written rows alone, the
+// table's earlier files marked deleted in it, data and delete files alike, and kept
+// for the snapshots before it, which still read them. A result of no rows empties the
+// table. New in 0.9.1.
+func WithIcebergOverwrite() IcebergSinkOption {
+	return func(c *icebergSinkCfg) { c.overwrite = true }
+}
+
+// SinkIceberg runs the query and appends its rows, or with WithIcebergOverwrite
+// replaces the table's rows with them, in the Apache Iceberg table at
 // location, a table of a path: its directory, whose metadata/ holds
 // v<N>.metadata.json and version-hint.text, as Hadoop's catalog and Spark's lay one
 // out. Where location holds no table, a new one is made of the frame's columns, of
@@ -34,7 +46,7 @@ type icebergSinkCfg struct{}
 // and the next metadata version, v<N+1>.metadata.json. The commit takes that name
 // only where no other writer has: a commit another came before is refused with an
 // error wrapping ErrIcebergCommitConflict, the write's files removed, never merged.
-// A result of no rows makes no snapshot.
+// An append of no rows makes no snapshot; an overwrite of none empties the table.
 //
 // Each column of the frame is one of the table's, matched by name, of its type or
 // one widened to it without loss (an int to a long, a float to a double); every
@@ -64,6 +76,7 @@ func (lf *LazyFrame) SinkIceberg(ctx context.Context, location string, opts ...I
 		if w, err = iceberg.PlanWrite(ctx, location, s); err != nil {
 			return err
 		}
+		w.Overwrite = icfg.overwrite
 		cols := make([]Expr, len(w.Columns))
 		ids = make([]ParquetFieldID, len(w.Columns))
 		for i, name := range w.Columns {

@@ -19,7 +19,7 @@ Step numbers below point at those records.
 
 ## Unreleased — toward v0.9.1
 
-On master after v0.9.0: step 568 so far, the first of I5 and I6, Iceberg's write half
+On master after v0.9.0: steps 568 and 569 so far, the first of I5 and I6, Iceberg's write half
 ([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
 
 ### Added
@@ -35,6 +35,10 @@ On master after v0.9.0: step 568 so far, the first of I5 and I6, Iceberg's write
   Manifests are written by hamba/avro, which arrow-go's `arrow/avro` already brought
   into the build. It is imported directly now, and brings golang/snappy, an eleventh
   module.
+- **Iceberg overwrites** (569): `WithIcebergOverwrite()` replaces a table's rows with
+  the query's, as Polars' `write_iceberg(mode="overwrite")`. The table's earlier data
+  and delete files are marked deleted in the new snapshot and kept for the snapshots
+  before it, which still read them. An overwrite of no rows empties the table.
 
 ---
 

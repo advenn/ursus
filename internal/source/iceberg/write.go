@@ -64,7 +64,9 @@ type Write struct {
 	IDs     []int32
 	// DataPath is the local path the data file is to be written to.
 	DataPath string
-	dataURI  string
+	// Overwrite replaces the table's rows with the written ones (step 569).
+	Overwrite bool
+	dataURI   string
 }
 
 var versionFile = regexp.MustCompile(`^v(\d+)\.metadata\.json$`)
@@ -297,57 +299,267 @@ func widens(from, to dtype.DataType) bool {
 	return (from == dtype.Int32 && to == dtype.Int64) || (from == dtype.Float32 && to == dtype.Float64)
 }
 
+// change is what a commit does to the table, for its snapshot's summary.
+type change struct {
+	op                                      string
+	addedFiles, addedRows, addedSize        int64
+	deletedFiles, deletedRows, deletedOther int64
+}
+
 // Commit commits the data file written to w.DataPath: its manifest, a manifest list
-// of the parent snapshot's manifests and it, and the next metadata version. A file of
-// no rows is removed and no snapshot made; a new table is committed all the same. On
-// any failure the data file is removed, and on a commit another came before, the
-// error wraps ErrCommitConflict.
+// of the parent snapshot's manifests and it, and the next metadata version. With
+// Overwrite, the parent's live files are not carried over but marked deleted, data
+// and delete files alike, in manifests of their own (step 569): the snapshot holds the
+// written rows alone, and its parents keep theirs.
+//
+// A file of no rows is removed and adds nothing: an append of none makes no snapshot,
+// a new table is committed all the same, and an overwrite of none empties the table.
+// On any failure the files the commit wrote are removed, and on a commit another
+// came before, the error wraps ErrCommitConflict.
 func (w *Write) Commit(ctx context.Context) (err error) {
+	var written []string
 	defer func() {
 		if err != nil {
 			os.Remove(w.DataPath)
+			for _, p := range written {
+				os.Remove(p)
+			}
 		}
 	}()
 	m, err := dataMetrics(w.DataPath, w)
 	if err != nil {
 		return err
 	}
-	if m["record_count"].(int64) == 0 {
+	rows := m["record_count"].(int64)
+	if rows == 0 {
 		os.Remove(w.DataPath)
-		if !w.created {
-			return nil
+		if !w.Overwrite || numberOf(w.meta["current-snapshot-id"]) <= 0 {
+			if !w.created {
+				return nil
+			}
+			return w.commitMetadata(ctx)
 		}
-		return w.commitMetadata(ctx)
 	}
 	snapID := w.newSnapshotID()
 	seq := numberOf(w.meta["last-sequence-number"]) + 1
-	manifestPath, manifestLen, err := w.writeManifest(snapID, m)
-	if err != nil {
+	ch := change{op: "append"}
+	var entries []map[string]any
+	if w.Overwrite {
+		ch.op = "overwrite"
+		dels, paths, err := w.deletedManifests(ctx, snapID, seq, &ch)
+		written = append(written, paths...)
+		if err != nil {
+			return err
+		}
+		entries = dels
+	} else if entries, err = w.parentManifests(ctx); err != nil {
 		return err
 	}
-	entries, err := w.parentManifests(ctx)
-	if err != nil {
-		os.Remove(manifestPath)
-		return err
+	if rows > 0 {
+		manifestPath, manifestLen, err := w.writeManifest(snapID, m)
+		if err != nil {
+			return err
+		}
+		written = append(written, manifestPath)
+		ch.addedFiles, ch.addedRows, ch.addedSize = 1, rows, m["file_size_in_bytes"].(int64)
+		entries = append(entries, map[string]any{
+			"manifest_path": w.uriOf(manifestPath), "manifest_length": manifestLen, "partition_spec_id": int32(0),
+			"content": int32(0), "sequence_number": seq, "min_sequence_number": seq, "added_snapshot_id": snapID,
+			"added_files_count": int32(1), "existing_files_count": int32(0), "deleted_files_count": int32(0),
+			"added_rows_count": rows, "existing_rows_count": int64(0), "deleted_rows_count": int64(0),
+			"partitions": []any{}, "key_metadata": nil,
+		})
 	}
-	rows := m["record_count"].(int64)
-	entries = append(entries, map[string]any{
-		"manifest_path": w.uriOf(manifestPath), "manifest_length": manifestLen, "partition_spec_id": int32(0),
-		"content": int32(0), "sequence_number": seq, "min_sequence_number": seq, "added_snapshot_id": snapID,
-		"added_files_count": int32(1), "existing_files_count": int32(0), "deleted_files_count": int32(0),
-		"added_rows_count": rows, "existing_rows_count": int64(0), "deleted_rows_count": int64(0),
-		"partitions": []any{}, "key_metadata": nil,
-	})
 	listPath := filepath.Join(w.dir, "metadata", fmt.Sprintf("snap-%d-1-%s.avro", snapID, newUUID()))
 	if err := w.writeList(listPath, snapID, seq, entries); err != nil {
-		os.Remove(manifestPath)
 		return err
 	}
-	w.addSnapshot(snapID, seq, w.uriOf(listPath), m)
-	if err := w.commitMetadata(ctx); err != nil {
-		os.Remove(manifestPath)
-		os.Remove(listPath)
-		return err
+	written = append(written, listPath)
+	w.addSnapshot(snapID, seq, w.uriOf(listPath), ch)
+	return w.commitMetadata(ctx)
+}
+
+// deletedManifests is the manifest list entries of manifests marking every live file
+// of the parent snapshot deleted by snapshot snapID, of sequence number seq: one
+// manifest of its data files, one of its delete files, each entry its file's record as
+// its manifest gives it, with its own sequence numbers. paths are the manifests
+// written, for the caller to remove on failure.
+func (w *Write) deletedManifests(ctx context.Context, snapID, seq int64, ch *change) ([]map[string]any, []string, error) {
+	parents, err := w.parentManifests(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	var data, deletes []map[string]any
+	var dataRows, deleteRows int64
+	for _, pm := range parents {
+		path := pm["manifest_path"].(string)
+		if pm["partition_spec_id"].(int32) != 0 {
+			return nil, nil, uerr.New(uerr.KindUnsupported, "sink_iceberg",
+				"%s is of partition spec %d; ursus overwrites a table of one unpartitioned spec", path, pm["partition_spec_id"])
+		}
+		recs, err := readAvro(ctx, path)
+		if err != nil {
+			return nil, nil, err
+		}
+		err = func() error {
+			defer release(recs)
+			for _, rec := range recs {
+				status, df := column(rec, "status"), column(rec, "data_file")
+				st, ok := df.(*array.Struct)
+				if status == nil || !ok {
+					return notManifest(path, "status and data_file")
+				}
+				seqs, fseqs := column(rec, "sequence_number"), column(rec, "file_sequence_number")
+				for i := range int(rec.NumRows()) {
+					switch s := intAt(status, i); {
+					case s < 0:
+						return notManifest(path, "an integer status")
+					case s == 2:
+						continue
+					}
+					file, err := dataFileRecord(st, i)
+					if err != nil {
+						return notManifest(path, err.Error())
+					}
+					// A sequence number of none is the manifest's, as a reader inherits it.
+					inherit := func(a arrow.Array) int64 {
+						if a != nil && !a.IsNull(i) {
+							return intAt(a, i)
+						}
+						return pm["sequence_number"].(int64)
+					}
+					e := map[string]any{"status": int32(2), "snapshot_id": snapID, "sequence_number": inherit(seqs),
+						"file_sequence_number": inherit(fseqs), "data_file": file}
+					if file["content"].(int32) == 0 {
+						data, dataRows = append(data, e), dataRows+file["record_count"].(int64)
+					} else {
+						deletes, deleteRows = append(deletes, e), deleteRows+file["record_count"].(int64)
+					}
+				}
+			}
+			return nil
+		}()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	ch.deletedFiles, ch.deletedRows, ch.deletedOther = int64(len(data)), dataRows, int64(len(deletes))
+	var out []map[string]any
+	var paths []string
+	for _, k := range []struct {
+		content int32
+		name    string
+		entries []map[string]any
+		rows    int64
+	}{{0, "data", data, dataRows}, {1, "deletes", deletes, deleteRows}} {
+		if len(k.entries) == 0 {
+			continue
+		}
+		path := filepath.Join(w.dir, "metadata", newUUID()+"-m0.avro")
+		n, err := writeAvro(path, manifestEntrySchema, w.manifestMeta(k.name), k.entries)
+		if err != nil {
+			return nil, paths, err
+		}
+		paths = append(paths, path)
+		out = append(out, map[string]any{
+			"manifest_path": w.uriOf(path), "manifest_length": n, "partition_spec_id": int32(0),
+			"content": k.content, "sequence_number": seq, "min_sequence_number": seq, "added_snapshot_id": snapID,
+			"added_files_count": int32(0), "existing_files_count": int32(0), "deleted_files_count": int32(len(k.entries)),
+			"added_rows_count": int64(0), "existing_rows_count": int64(0), "deleted_rows_count": k.rows,
+			"partitions": []any{}, "key_metadata": nil,
+		})
+	}
+	return out, paths, nil
+}
+
+// dataFileFields are the fields of a manifest entry's data_file this file writes, as
+// manifestEntrySchema names them.
+var dataFileFields = []string{"content", "file_path", "file_format", "partition", "record_count",
+	"file_size_in_bytes", "column_sizes", "value_counts", "null_value_counts", "nan_value_counts", "lower_bounds",
+	"upper_bounds", "key_metadata", "split_offsets", "equality_ids", "sort_order_id"}
+
+// dataFileRecord is row i of a manifest's data_file as a record to write again: each
+// field as its manifest holds it, one of none null, and format v1's content 0. A record
+// without its path, format, record count or size, or of a partition, is refused.
+func dataFileRecord(st *array.Struct, i int) (map[string]any, error) {
+	rec := make(map[string]any, len(dataFileFields))
+	for _, f := range dataFileFields {
+		if a := field(st, f); a != nil {
+			rec[f] = toAvro(a, i)
+		} else {
+			rec[f] = nil
+		}
+	}
+	if rec["content"] == nil {
+		rec["content"] = int32(0)
+	}
+	for _, f := range []string{"file_path", "file_format", "record_count", "file_size_in_bytes"} {
+		if rec[f] == nil {
+			return nil, errors.New("a data file's " + f)
+		}
+	}
+	if _, ok := rec["content"].(int32); !ok {
+		return nil, errors.New("an integer content")
+	}
+	if _, ok := rec["record_count"].(int64); !ok {
+		return nil, errors.New("a long record count")
+	}
+	part, _ := rec["partition"].(map[string]any)
+	if len(part) > 0 {
+		return nil, errors.New("an unpartitioned data file")
+	}
+	rec["partition"] = map[string]any{}
+	return rec, nil
+}
+
+// toAvro is row i of a, as arrow-go's arrow/avro read it, as the value hamba/avro
+// writes again: a record a map, an array or a map of int keys a slice, a date its
+// days and a timestamp its ticks; nil for a null and for a type not written.
+func toAvro(a arrow.Array, i int) any {
+	if a.IsNull(i) {
+		return nil
+	}
+	switch c := a.(type) {
+	case *array.Int32:
+		return c.Value(i)
+	case *array.Int64:
+		return c.Value(i)
+	case *array.Float32:
+		return c.Value(i)
+	case *array.Float64:
+		return c.Value(i)
+	case *array.Boolean:
+		return c.Value(i)
+	case *array.String:
+		return c.Value(i)
+	case *array.LargeString:
+		return c.Value(i)
+	case *array.Binary:
+		return bytes.Clone(c.Value(i))
+	case *array.FixedSizeBinary:
+		return bytes.Clone(c.Value(i))
+	case *array.Date32:
+		return int32(c.Value(i))
+	case *array.Timestamp:
+		return int64(c.Value(i))
+	case *array.Struct:
+		st := c.DataType().(*arrow.StructType)
+		m := make(map[string]any, c.NumField())
+		for j := range c.NumField() {
+			m[st.Field(j).Name] = toAvro(c.Field(j), i)
+		}
+		return m
+	case listLike:
+		start, end := c.ValueOffsets(i)
+		vals := c.ListValues()
+		if start < 0 || end < start || end > int64(vals.Len()) {
+			return nil
+		}
+		out := make([]any, 0, end-start)
+		for j := start; j < end; j++ {
+			out = append(out, toAvro(vals, int(j)))
+		}
+		return out
 	}
 	return nil
 }
@@ -695,15 +907,20 @@ func writeAvro(path, schema string, meta map[string]string, records []map[string
 // snapID, its sequence number inherited from the manifest list's.
 func (w *Write) writeManifest(snapID int64, m map[string]any) (string, int64, error) {
 	path := filepath.Join(w.dir, "metadata", newUUID()+"-m0.avro")
-	sch, _ := json.Marshal(schemaJSON(w.schema))
-	meta := map[string]string{
-		"schema": string(sch), "schema-id": strconv.Itoa(w.schema.ID), "partition-spec": w.specJSON,
-		"partition-spec-id": "0", "format-version": "2", "content": "data",
-	}
 	entry := map[string]any{"status": int32(1), "snapshot_id": snapID, "sequence_number": nil,
 		"file_sequence_number": nil, "data_file": m}
-	n, err := writeAvro(path, manifestEntrySchema, meta, []map[string]any{entry})
+	n, err := writeAvro(path, manifestEntrySchema, w.manifestMeta("data"), []map[string]any{entry})
 	return path, n, err
+}
+
+// manifestMeta is the header metadata of a manifest of the table's, of content data
+// or deletes.
+func (w *Write) manifestMeta(content string) map[string]string {
+	sch, _ := json.Marshal(schemaJSON(w.schema))
+	return map[string]string{
+		"schema": string(sch), "schema-id": strconv.Itoa(w.schema.ID), "partition-spec": w.specJSON,
+		"partition-spec-id": "0", "format-version": "2", "content": content,
+	}
 }
 
 // parentManifests is the manifest list of the table's current snapshot as records to
@@ -787,36 +1004,46 @@ func (w *Write) writeList(path string, snapID, seq int64, entries []map[string]a
 }
 
 // addSnapshot makes snapshot snapID, of the manifest list at listURI, the table's
-// current one in w.meta.
-func (w *Write) addSnapshot(snapID, seq int64, listURI string, m map[string]any) {
+// current one in w.meta, its summary ch's.
+func (w *Write) addSnapshot(snapID, seq int64, listURI string, ch change) {
 	now := time.Now().UnixMilli()
-	rows := m["record_count"].(int64)
-	summary := map[string]any{"operation": "append", "added-data-files": "1",
-		"added-records":    strconv.FormatInt(rows, 10),
-		"added-files-size": strconv.FormatInt(m["file_size_in_bytes"].(int64), 10)}
+	n := func(v int64) string { return strconv.FormatInt(v, 10) }
+	summary := map[string]any{"operation": ch.op}
+	if ch.addedFiles > 0 {
+		summary["added-data-files"], summary["added-records"], summary["added-files-size"] =
+			n(ch.addedFiles), n(ch.addedRows), n(ch.addedSize)
+	}
+	if ch.deletedFiles > 0 {
+		summary["deleted-data-files"], summary["deleted-records"] = n(ch.deletedFiles), n(ch.deletedRows)
+	}
+	if ch.deletedOther > 0 {
+		summary["removed-delete-files"] = n(ch.deletedOther)
+	}
 	snap := map[string]any{"snapshot-id": snapID, "sequence-number": seq, "timestamp-ms": now,
 		"manifest-list": listURI, "summary": summary, "schema-id": w.schema.ID}
-	if cur := numberOf(w.meta["current-snapshot-id"]); cur > 0 {
+	cur := numberOf(w.meta["current-snapshot-id"])
+	if cur > 0 {
 		snap["parent-snapshot-id"] = cur
+	}
+	switch {
+	case ch.op == "overwrite" || cur <= 0:
+		summary["total-records"], summary["total-data-files"], summary["total-delete-files"] =
+			n(ch.addedRows), n(ch.addedFiles), "0"
+	default:
 		for _, s := range w.meta["snapshots"].([]any) {
-			if sm, ok := s.(map[string]any); ok && numberOf(sm["snapshot-id"]) == cur {
-				if ps, ok := sm["summary"].(map[string]any); ok {
-					for _, k := range []string{"total-records", "total-data-files"} {
-						if v, ok := ps[k].(string); ok {
-							if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-								add := rows
-								if k == "total-data-files" {
-									add = 1
-								}
-								summary[k] = strconv.FormatInt(n+add, 10)
-							}
-						}
+			sm, ok := s.(map[string]any)
+			if !ok || numberOf(sm["snapshot-id"]) != cur {
+				continue
+			}
+			ps, _ := sm["summary"].(map[string]any)
+			for k, add := range map[string]int64{"total-records": ch.addedRows, "total-data-files": ch.addedFiles} {
+				if v, ok := ps[k].(string); ok {
+					if t, err := strconv.ParseInt(v, 10, 64); err == nil {
+						summary[k] = n(t + add)
 					}
 				}
 			}
 		}
-	} else {
-		summary["total-records"], summary["total-data-files"] = strconv.FormatInt(rows, 10), "1"
 	}
 	appendTo := func(key string, v any) {
 		list, _ := w.meta[key].([]any)
