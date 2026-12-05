@@ -17,7 +17,9 @@ import pathlib
 import sys
 
 import pyarrow.parquet as pq
+from pyiceberg.expressions import EqualTo
 from pyiceberg.table import StaticTable
+from pyspark.sql import functions as F
 
 from .iceberg_deletes import session
 
@@ -39,7 +41,20 @@ def main(argv: list[str]) -> int:
         rows = table.scan().to_arrow().select(cols).to_pylist()
         got = sorted(tuple(r[k] for k in cols) for r in rows)
         assert got == want, f"{c['name']}: pyiceberg reads {len(got)} rows, ursus wrote {len(want)}"
-        print(f"{c['name']}: {len(want)} rows, as Spark and pyiceberg read them")
+        filters = 0
+        if c.get("filtered"):
+            # Step 570: a filter on a column of the partition spec reads the files its
+            # partition values allow, in Spark and pyiceberg; a value written wrong
+            # loses the row. Every third row, each of its partitioned columns.
+            for row in want[::3]:
+                for k in ("id", "s", "d", "ts"):
+                    v = row[cols.index(k)]
+                    n = sum(1 for r in want if r[cols.index(k)] == v)
+                    got_spark = spark.table(f"local.db.{c['name']}").where(F.col(k) == F.lit(v)).count()
+                    got_py = table.scan(row_filter=EqualTo(k, v)).to_arrow().num_rows
+                    assert got_spark == n and got_py == n, f"{c['name']}: {k} == {v!r}: Spark {got_spark}, pyiceberg {got_py}, wrote {n}"
+                    filters += 1
+        print(f"{c['name']}: {len(want)} rows, as Spark and pyiceberg read them; {filters} filtered reads")
     spark.stop()
     return 0
 

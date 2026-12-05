@@ -19,7 +19,7 @@ Step numbers below point at those records.
 
 ## Unreleased — toward v0.9.1
 
-On master after v0.9.0: steps 568 and 569 so far, the first of I5 and I6, Iceberg's write half
+On master after v0.9.0: steps 568 to 570 so far, the first of I5 and I6, Iceberg's write half
 ([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
 
 ### Added
@@ -30,8 +30,8 @@ On master after v0.9.0: steps 568 and 569 so far, the first of I5 and I6, Iceber
   bounds and null counts, and the next metadata version, `v<N+1>.metadata.json`.
   Where location holds no table, a new one is made, format v2, unpartitioned. A
   commit another writer's came before is refused, nothing of it left in the table,
-  with an error that wraps `ErrIcebergCommitConflict`. Refused for now: partitioned
-  tables, tables of format v1 or v3, tables a catalog holds, and nested columns.
+  with an error that wraps `ErrIcebergCommitConflict`. Refused for now:
+  tables of format v1 or v3, tables a catalog holds, and nested columns.
   Manifests are written by hamba/avro, which arrow-go's `arrow/avro` already brought
   into the build. It is imported directly now, and brings golang/snappy, an eleventh
   module.
@@ -39,6 +39,10 @@ On master after v0.9.0: steps 568 and 569 so far, the first of I5 and I6, Iceber
   the query's, as Polars' `write_iceberg(mode="overwrite")`. The table's earlier data
   and delete files are marked deleted in the new snapshot and kept for the snapshots
   before it, which still read them. An overwrite of no rows empties the table.
+- **Partitioned Iceberg tables written** (570): `SinkIceberg` appends to, and
+  overwrites, a table partitioned by identity, bucket, truncate, year, month, day,
+  hour or void. Each row's partition values are computed as Iceberg's spec has them,
+  and each partition is streamed to a data file of its own.
 
 ---
 

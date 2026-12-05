@@ -224,8 +224,9 @@ The table is a path's, laid out as Hadoop's catalog and Spark's lay one out:
 pyiceberg read what it writes. Each write commits the next metadata version. Where
 another writer committed first, it is refused with `ErrIcebergCommitConflict` and
 can be made again. `WithIcebergOverwrite()` replaces the table's rows instead, and
-time travel still reads the snapshots before. A partitioned table, and a table a catalog holds, are refused for
-now.
+time travel still reads the snapshots before. A partitioned table is written by its
+spec, under any of Iceberg's transforms, a file a partition. A table a catalog holds
+is refused for now.
 
 Not yet: format v3's deletion vectors are refused, as are data files in Avro or ORC and
 tables in object storage; a field nested in a struct, list or map is matched by name.
