@@ -94,8 +94,10 @@ func PlanWrite(ctx context.Context, location string, s *dtype.Schema) (*Write, e
 	name := fmt.Sprintf("00000-0-%s.parquet", newUUID())
 	w.DataPath = filepath.Join(dir, "data", name)
 	w.dataURI = strings.TrimSuffix(w.loc, "/") + "/data/" + name
-	if err := os.MkdirAll(filepath.Dir(w.DataPath), 0o755); err != nil {
-		return nil, uerr.Wrap(err, uerr.KindIO, "sink_iceberg", "making the table's data directory")
+	for _, d := range []string{filepath.Dir(w.DataPath), filepath.Join(dir, "metadata")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return nil, uerr.Wrap(err, uerr.KindIO, "sink_iceberg", "making the table's directories")
+		}
 	}
 	return w, nil
 }
