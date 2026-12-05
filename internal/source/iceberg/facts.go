@@ -37,27 +37,27 @@ import (
 // a renamed column's facts are its new name's and a dropped one's are not read; a
 // column the file lacks has none, and is read.
 
-// column is a top-level column of the scan's schema.
-type column struct {
+// tableCol is a top-level column of the scan's schema.
+type tableCol struct {
 	name string
 	prim string // its Iceberg primitive type; "" for a struct, list or map
 }
 
 // columnsOf is schema s's top-level columns by field ID.
-func columnsOf(s *Schema) map[int32]column {
-	out := make(map[int32]column, len(s.Fields))
+func columnsOf(s *Schema) map[int32]tableCol {
+	out := make(map[int32]tableCol, len(s.Fields))
 	for _, f := range s.Fields {
 		var prim string
 		if json.Unmarshal(f.Type, &prim) != nil {
 			prim = ""
 		}
-		out[f.ID] = column{name: f.Name, prim: prim}
+		out[f.ID] = tableCol{name: f.Name, prim: prim}
 	}
 	return out
 }
 
 // factsOf is the facts of data file i of a manifest, df its data_file column.
-func factsOf(df *array.Struct, i int, cols map[int32]column, spec []PartitionField) map[string]parquet.ColumnFacts {
+func factsOf(df *array.Struct, i int, cols map[int32]tableCol, spec []PartitionField) map[string]parquet.ColumnFacts {
 	rows := int64(-1)
 	if v, ok := ordinal(field(df, "record_count"), i); ok && v >= 0 {
 		rows = v

@@ -96,7 +96,7 @@ func (t *Table) DataFiles(ctx context.Context, s *Snapshot, sch *Schema) ([]Data
 }
 
 // manifestFiles is the live data files of manifest path's records, with their facts.
-func manifestFiles(t *Table, path string, recs []arrow.RecordBatch, cols map[int32]column,
+func manifestFiles(t *Table, path string, recs []arrow.RecordBatch, cols map[int32]tableCol,
 	spec []PartitionField) ([]DataFile, error) {
 	var files []DataFile
 	for _, rec := range recs {
