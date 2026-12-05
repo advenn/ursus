@@ -37,6 +37,16 @@ jobs:
       # No feature of the last tag's public API may be gone (steps 401, 494): make api.
       - name: the public API unchanged
         run: go run ./internal/gen/api -check
+      # The tree's public API, listed as a release's api/<tag>.txt is (step 567), an
+      # artifact of every run: a release's listing is CI's, built of the commit it
+      # lists, and needs no local build. Its header names the tag v0.0.0-next.
+      - name: the public API listed
+        run: go run ./internal/gen/api -tag v0.0.0-next > "$RUNNER_TEMP/api-next.txt"
+      - name: the API listing, kept
+        uses: actions/upload-artifact@v6
+        with:
+          name: api-listing
+          path: ${{ runner.temp }}/api-next.txt
       # No test function may hold more hand-typed expected values than
       # internal/gen/testinventory/baseline.txt allows (step 504): make testinventory.
       - name: no new hand-typed test values
