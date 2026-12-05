@@ -19,7 +19,7 @@ Step numbers below point at those records.
 
 ## Unreleased — toward v0.9.0
 
-On master after v0.8.2: steps 554 to 565 so far, the first of v0.9's Parquet half
+On master after v0.8.2: steps 554 to 566 so far, the first of v0.9's Parquet half
 ([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
 
 ### Added
@@ -117,6 +117,15 @@ On master after v0.8.2: steps 554 to 565 so far, the first of v0.9's Parquet hal
   partition values, under the identity, bucket, truncate, year, month, day and hour
   transforms, and by their columns' bounds and null counts. The Parquet source's
   `Source.FileStats` counts them.
+- **Iceberg deletes applied** (566): a snapshot with format v2's position and
+  equality deletes reads without the rows they delete, each delete applied to the
+  files Iceberg's sequence numbers and partitions give it; an equality delete's null
+  matches a null. A file of position deletes is read whole. Format v3's deletion
+  vectors are refused.
+- **Parquet files from parquet-mr are read** (566): Spark's, Hive's and Iceberg's Java
+  writers list the deprecated BIT_PACKED among a column chunk's encodings, for its
+  levels, and ursus refused every such file before reading a page. The levels are
+  read; a page whose values claim BIT_PACKED is still refused.
 
 With no option, the writer writes the same file as v0.8.2.
 

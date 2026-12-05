@@ -38,6 +38,12 @@ var allowedEncodings = map[parquet.Encoding]bool{
 	parquet.Encodings.DeltaByteArray:       true,
 	parquet.Encodings.DeltaLengthByteArray: true,
 	parquet.Encodings.ByteStreamSplit:      true, // decodable says on which types
+	// The deprecated levels encoding. parquet-mr, the writer of Spark, Hive and
+	// Iceberg's Java, lists it in a chunk's encodings for a v1 page's levels, even of
+	// a column of no level at all: such files were refused whole (step 566). arrow-go's
+	// level decoder reads it; a page whose values claimed it has no value decoder, and
+	// is refused as it is read.
+	parquet.Encodings.BitPacked: true,
 }
 
 func checkEncodings(rg *metadata.RowGroupMetaData, col int, name string) error {
@@ -80,11 +86,11 @@ func checkEncodings(rg *metadata.RowGroupMetaData, col int, name string) error {
 // integers decode it. FIXED_LEN_BYTE_ARRAY under DELTA_BYTE_ARRAY, which
 // parquet-mr's v2 writer produces, got through unchecked, with no decoder for it.
 //
-// RLE is allowed on every type because the levels are RLE-encoded, and a chunk's
-// list of encodings does not say which pages used which.
+// RLE and BIT_PACKED are allowed on every type because the levels are encoded in
+// them, and a chunk's list of encodings does not say which pages used which.
 func decodable(t parquet.Type, e parquet.Encoding) bool {
 	switch e {
-	case parquet.Encodings.Plain, parquet.Encodings.RLE:
+	case parquet.Encodings.Plain, parquet.Encodings.RLE, parquet.Encodings.BitPacked:
 		return true
 	case parquet.Encodings.PlainDict, parquet.Encodings.RLEDict:
 		return t != parquet.Types.Boolean

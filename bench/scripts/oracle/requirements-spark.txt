@@ -1,0 +1,4 @@
+# Step 566: the iceberg-deletes job, Spark writing Iceberg tables of deletes,
+# beside the oracle package's own.
+-r requirements.txt
+pyspark==3.5.5
