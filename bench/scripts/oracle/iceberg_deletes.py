@@ -29,6 +29,7 @@ The tables:
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import pathlib
 import sys
@@ -41,14 +42,13 @@ ICEBERG = "1.9.1"
 MOR = ("'format-version'='2', 'write.delete.mode'='merge-on-read', 'write.update.mode'='merge-on-read', "
        "'write.merge.mode'='merge-on-read'")
 
-ARROW = {"bigint": pa.int64(), "string": pa.string(), "int": pa.int32()}
+ARROW = {"bigint": pa.int64(), "string": pa.string(), "int": pa.int32(), "date": pa.date32(),
+         "timestamp_ntz": pa.timestamp("us"), "double": pa.float64()}
 
 
-def main(argv: list[str]) -> int:
-    out = pathlib.Path(argv[0]).resolve()
-    out.mkdir(parents=True, exist_ok=True)
-    wh = out / "warehouse"
-    spark = (SparkSession.builder.master("local[2]").appName("ursus-iceberg-deletes")
+def session(wh: pathlib.Path) -> SparkSession:
+    """A Spark session of Iceberg's runtime and a Hadoop catalog, local, at wh."""
+    return (SparkSession.builder.master("local[2]").appName("ursus-iceberg")
              .config("spark.jars.packages", f"org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:{ICEBERG}")
              .config("spark.sql.extensions", "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
              .config("spark.sql.catalog.local", "org.apache.iceberg.spark.SparkCatalog")
@@ -58,6 +58,13 @@ def main(argv: list[str]) -> int:
              .config("spark.sql.shuffle.partitions", "2")
              .config("spark.ui.enabled", "false")
              .getOrCreate())
+
+
+def main(argv: list[str]) -> int:
+    out = pathlib.Path(argv[0]).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    wh = out / "warehouse"
+    spark = session(wh)
     print(f"iceberg_deletes: Spark {spark.version}, Iceberg {ICEBERG}")
     jvm, gw = spark._jvm, spark.sparkContext._gateway
     cases: list[dict] = []
@@ -163,6 +170,18 @@ def main(argv: list[str]) -> int:
         done("dv_v3", cols, {i: r for i, r in want.items() if i >= 3}, refused=True)
     except Exception as e:  # a runtime that writes no v3 table: the case is left out, said so
         print(f"iceberg_deletes: dv_v3 left out: {e}".splitlines()[0])
+
+    # spark_made_v2 (step 568): a table Spark made, which TestIcebergSinkForSpark
+    # appends to, and iceberg_check_writes.py reads again with Spark and pyiceberg.
+    cols = [("id", "bigint"), ("s", "string"), ("d", "date"), ("ts", "timestamp_ntz"), ("f", "double"),
+            ("n", "int")]
+    create("spark_made_v2", cols, "'format-version'='2'")
+    want = {i: (i, f"spark {i}", dt.date(2026, 1, 1) + dt.timedelta(days=i),
+                dt.datetime(2026, 3, 1) + dt.timedelta(hours=7 * i), i * 0.5, None if i % 4 == 0 else i)
+            for i in range(30)}
+    append("spark_made_v2", cols, list(want.values()))
+    done("spark_made_v2", cols, want)
+    (out / "sink.json").write_text(json.dumps({"db": str(wh / "db"), "spark_made": cases[-1]}, indent=1))
 
     (out / "cases.json").write_text(json.dumps(cases, indent=1))
     print(f"{len(cases)} tables under {out}")
