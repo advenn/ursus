@@ -217,6 +217,15 @@ and an equality delete the rows equal to one of its rows in its columns, a null 
 to a null, each where Iceberg's sequence numbers and partitions apply it. A file with
 position deletes is read whole before a filter, as its rows must be numbered.
 
+`lf.SinkIceberg(ctx, "warehouse/db/events")` appends a query's rows to a table, or
+makes the table where there is none: format v2, unpartitioned, of the frame's columns.
+The table is a path's, laid out as Hadoop's catalog and Spark's lay one out:
+`metadata/v<N>.metadata.json` and `version-hint.text`. Spark's Hadoop catalog and
+pyiceberg read what it writes. Each write commits the next metadata version. Where
+another writer committed first, it is refused with `ErrIcebergCommitConflict` and
+can be made again. A partitioned table, and a table a catalog holds, are refused for
+now.
+
 Not yet: format v3's deletion vectors are refused, as are data files in Avro or ORC and
 tables in object storage; a field nested in a struct, list or map is matched by name.
 

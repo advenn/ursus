@@ -19,6 +19,8 @@ on:
       - 'oracle_avroiceberg_test.go'
       - 'iceberg.go'
       - 'iceberg_test.go'
+      - 'iceberg_write.go'
+      - 'iceberg_write_test.go'
       - 'internal/source/iceberg/**'
   workflow_dispatch:
 
@@ -98,6 +100,16 @@ jobs:
         env:
           URSUS_ICEBERG_DELETES_DIR: ${{ runner.temp }}/deletes
         run: go test -count=1 -v -run '^TestIcebergDeletesForSpark$' .
+
+      # Step 568: ursus appends to a table Spark made and makes one of its own, and
+      # Spark and pyiceberg read both.
+      - name: ursus writes Iceberg tables
+        env:
+          URSUS_ICEBERG_DELETES_DIR: ${{ runner.temp }}/deletes
+        run: go test -count=1 -v -run '^TestIcebergSinkForSpark$' .
+
+      - name: Spark and pyiceberg read what ursus wrote
+        run: python -m bench.scripts.oracle.iceberg_check_writes "${{ runner.temp }}/deletes"
 
   nested:
     # Step 556: each frame of the parquetnested group's roundtrip cases, written by

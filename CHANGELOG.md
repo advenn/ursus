@@ -17,6 +17,27 @@ Step numbers below point at those records.
 
 ---
 
+## Unreleased — toward v0.9.1
+
+On master after v0.9.0: step 568 so far, the first of I5 and I6, Iceberg's write half
+([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
+
+### Added
+
+- **Apache Iceberg tables written: appends** (568): `SinkIceberg(ctx, location)`
+  appends a query's rows to the table of a path, laid out as Hadoop's catalog and
+  Spark's lay one: its data a Parquet file of field IDs, a manifest with its columns'
+  bounds and null counts, and the next metadata version, `v<N+1>.metadata.json`.
+  Where location holds no table, a new one is made, format v2, unpartitioned. A
+  commit another writer's came before is refused, nothing of it left in the table,
+  with an error that wraps `ErrIcebergCommitConflict`. Refused for now: partitioned
+  tables, tables of format v1 or v3, tables a catalog holds, and nested columns.
+  Manifests are written by hamba/avro, which arrow-go's `arrow/avro` already brought
+  into the build. It is imported directly now, and brings golang/snappy, an eleventh
+  module.
+
+---
+
 ## v0.9.0 — 2026-12-05
 
 Everything since `v0.8.2` (2026-11-29): steps 554 to 566, released by step 567
