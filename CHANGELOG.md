@@ -122,6 +122,10 @@ On master after v0.8.2: steps 554 to 566 so far, the first of v0.9's Parquet hal
   files Iceberg's sequence numbers and partitions give it; an equality delete's null
   matches a null. A file of position deletes is read whole. Format v3's deletion
   vectors are refused.
+- **Parquet files from parquet-mr are read** (566): Spark's, Hive's and Iceberg's Java
+  writers list the deprecated BIT_PACKED among a column chunk's encodings, for its
+  levels, and ursus refused every such file before reading a page. The levels are
+  read; a page whose values claim BIT_PACKED is still refused.
 
 With no option, the writer writes the same file as v0.8.2.
 

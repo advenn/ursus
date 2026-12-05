@@ -62,4 +62,16 @@ and Spark's own reading is asserted equal to them first. `TestIcebergDeletesForS
 holds ursus's reading of each table to those rows, whole and through a filter and a
 projection.
 
+## A Parquet bug the Spark tables found
+
+The first run read none of Spark's data files: "column "id" uses the BIT_PACKED
+encoding, which cannot be decoded". parquet-mr, the writer of Spark, Hive and
+Iceberg's Java, lists the deprecated BIT_PACKED among a chunk's encodings for a v1
+page's levels, even for a column of no level. `checkEncodings` refused it up front,
+so every parquet-mr file was refused. BIT_PACKED is now allowed, as RLE is, because a
+chunk's list does not say which pages used it for what. arrow-go's level decoder
+reads it, step 517's own page reader already did, and a page whose values claimed it
+is refused as it is read. The Spark tables are the test; FuzzScanParquet runs over
+the change.
+
 Nothing ran on the laptop; CI runs it all.
