@@ -888,6 +888,14 @@ func (w *Write) commitMetadata(ctx context.Context) error {
 			err = os.Rename(hint.Name(), filepath.Join(dir, "version-hint.text"))
 		}
 		os.Remove(hint.Name())
+		if err == nil {
+			// Hadoop's local file system keeps a checksum beside each file it writes;
+			// the hint's, written by Spark, no longer matches, and a Hadoop reader
+			// would log the mismatch and list the directory instead of reading it.
+			if rerr := os.Remove(filepath.Join(dir, ".version-hint.text.crc")); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+				err = rerr
+			}
+		}
 	}
 	if err != nil {
 		// The commit stands: v<next> is the newest version, which a reader finds

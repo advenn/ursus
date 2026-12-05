@@ -49,7 +49,10 @@ fork it. Catalogs are I6.
 4. **The commit.** `v<N+1>.metadata.json` is made by `os.Link` of a temporary file,
    which fails where the name exists. That is another writer's commit: the error
    wraps `ErrCommitConflict` (public as `ErrIcebergCommitConflict`), and the
-   manifest, list and data file are removed. Then `version-hint.text` is replaced.
+   manifest, list and data file are removed. Then `version-hint.text` is replaced,
+   and a `.version-hint.text.crc` beside it, Hadoop's local file system's checksum,
+   removed. The first CI run against Spark found it stale: Hadoop logged a checksum
+   error and listed the directory instead, which read the right version anyway.
    A result of no rows makes no snapshot; a new table is still committed.
 
 hamba/avro was in the build through arrow-go's reader. It is imported directly now,
