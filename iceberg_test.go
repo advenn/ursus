@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -57,21 +59,44 @@ func TestIcebergTablesForPyiceberg(t *testing.T) {
 			if c.AsOfMs != nil {
 				opts = append(opts, ursus.WithIcebergAsOf(time.UnixMilli(*c.AsOfMs)))
 			}
-			lf, err := ursus.ScanIceberg(ctx, c.Table, opts...)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, err := lf.Sort(ursus.Asc(ursus.Col("id"))).Collect(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
 			want, err := ursus.ScanParquet(c.Want).Sort(ursus.Asc(ursus.Col("id"))).Collect(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
-			ursustest.AssertFrameEqual(t, got, want)
+			// Step 572: read at its path, and through an fs.FS, alike.
+			fsys, name := icebergFS(c.Table)
+			for _, scan := range []struct {
+				how string
+				lf  func() (*ursus.LazyFrame, error)
+			}{{"ScanIceberg", func() (*ursus.LazyFrame, error) { return ursus.ScanIceberg(ctx, c.Table, opts...) }},
+				{"ScanIcebergFS", func() (*ursus.LazyFrame, error) { return ursus.ScanIcebergFS(ctx, fsys, name, opts...) }}} {
+				lf, err := scan.lf()
+				if err != nil {
+					t.Fatalf("%s: %v", scan.how, err)
+				}
+				got, err := lf.Sort(ursus.Asc(ursus.Col("id"))).Collect(ctx)
+				if err != nil {
+					t.Fatalf("%s: %v", scan.how, err)
+				}
+				ursustest.AssertFrameEqual(t, got, want)
+			}
 		})
 	}
+}
+
+// icebergFS is the table at path as ScanIcebergFS takes it: the directory above the
+// table's own as an fs.FS, and the table's path in it, a metadata file's under the
+// table's metadata/. A file: URI, as pyiceberg gives a table's location, is its path.
+func icebergFS(path string) (fs.FS, string) {
+	if u, err := url.Parse(path); err == nil && u.Scheme == "file" {
+		path = filepath.FromSlash(u.Path)
+	}
+	root := path
+	if strings.HasSuffix(path, ".metadata.json") {
+		root = filepath.Dir(filepath.Dir(path))
+	}
+	rel, _ := filepath.Rel(filepath.Dir(root), path)
+	return os.DirFS(filepath.Dir(root)), filepath.ToSlash(rel)
 }
 
 // icebergTable writes a table directory whose metadata/ holds metadata, as the
@@ -319,42 +344,58 @@ func TestIcebergDeletesForSpark(t *testing.T) {
 		t.Fatal("no table to check")
 	}
 	ctx := t.Context()
-	c := ursus.Col
 	for _, tc := range cases {
 		t.Run(tc.Name, func(t *testing.T) {
-			lf, err := ursus.ScanIceberg(ctx, tc.Table)
-			if tc.Refused {
-				if err == nil {
-					_, err = lf.Collect(ctx)
-				}
-				if !errors.Is(err, ursus.ErrUnsupported) {
-					t.Fatalf("%v, not refused as unsupported", err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, q := range []struct {
-				what string
-				of   func(*ursus.LazyFrame) *ursus.LazyFrame
-			}{
-				{"whole", func(lf *ursus.LazyFrame) *ursus.LazyFrame { return lf }},
-				{"id < 40, id alone", func(lf *ursus.LazyFrame) *ursus.LazyFrame {
-					return lf.Filter(c("id").Lt(int64(40))).Select(c("id"))
-				}},
-			} {
-				got, err := q.of(lf).Sort(ursus.Asc(c("id"))).Collect(ctx)
-				if err != nil {
-					t.Fatalf("%s: %v", q.what, err)
-				}
-				want, err := q.of(ursus.ScanParquet(tc.Want)).Sort(ursus.Asc(c("id"))).Collect(ctx)
-				if err != nil {
-					t.Fatalf("%s: %v", q.what, err)
-				}
-				t.Logf("%s: %d rows", q.what, got.Height())
-				ursustest.AssertFrameEqual(t, got, want)
+			// Step 572: read at its path, and through an fs.FS, alike.
+			fsys, name := icebergFS(tc.Table)
+			for _, scan := range []struct {
+				how string
+				lf  func() (*ursus.LazyFrame, error)
+			}{{"ScanIceberg", func() (*ursus.LazyFrame, error) { return ursus.ScanIceberg(ctx, tc.Table) }},
+				{"ScanIcebergFS", func() (*ursus.LazyFrame, error) { return ursus.ScanIcebergFS(ctx, fsys, name) }}} {
+				t.Run(scan.how, func(t *testing.T) { checkDeletes(t, scan.lf, tc.Want, tc.Refused) })
 			}
 		})
+	}
+}
+
+// checkDeletes holds the table scan reads to the rows of the Parquet file want,
+// whole and filtered; or, where refused, to an unsupported error.
+func checkDeletes(t *testing.T, scan func() (*ursus.LazyFrame, error), wantPath string, refused bool) {
+	t.Helper()
+	ctx := t.Context()
+	c := ursus.Col
+	lf, err := scan()
+	if refused {
+		if err == nil {
+			_, err = lf.Collect(ctx)
+		}
+		if !errors.Is(err, ursus.ErrUnsupported) {
+			t.Fatalf("%v, not refused as unsupported", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []struct {
+		what string
+		of   func(*ursus.LazyFrame) *ursus.LazyFrame
+	}{
+		{"whole", func(lf *ursus.LazyFrame) *ursus.LazyFrame { return lf }},
+		{"id < 40, id alone", func(lf *ursus.LazyFrame) *ursus.LazyFrame {
+			return lf.Filter(c("id").Lt(int64(40))).Select(c("id"))
+		}},
+	} {
+		got, err := q.of(lf).Sort(ursus.Asc(c("id"))).Collect(ctx)
+		if err != nil {
+			t.Fatalf("%s: %v", q.what, err)
+		}
+		want, err := q.of(ursus.ScanParquet(wantPath)).Sort(ursus.Asc(c("id"))).Collect(ctx)
+		if err != nil {
+			t.Fatalf("%s: %v", q.what, err)
+		}
+		t.Logf("%s: %d rows", q.what, got.Height())
+		ursustest.AssertFrameEqual(t, got, want)
 	}
 }

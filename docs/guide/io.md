@@ -230,8 +230,12 @@ spec, under any of Iceberg's transforms, a file a partition.
 as Spark's `overwritePartitions()`, and keeps the rest. A table a catalog holds is
 refused for now.
 
-Not yet: format v3's deletion vectors are refused, as are data files in Avro or ORC and
-tables in object storage; a field nested in a struct, list or map is matched by name.
+`ScanIcebergFS(ctx, fsys, "lake/events")` reads a table through any `fs.FS`. Each
+file the metadata names is read at its path below the table's location, whatever its
+scheme. So a table copied out of S3, embedded in a binary or served by an `fs.FS`
+over an object store reads where it lies.
+
+Not yet: format v3's deletion vectors are refused, as are data files in Avro or ORC; a field nested in a struct, list or map is matched by name.
 
 ## From object storage
 
