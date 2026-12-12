@@ -235,6 +235,12 @@ file the metadata names is read at its path below the table's location, whatever
 scheme. So a table copied out of S3, embedded in a binary or served by an `fs.FS`
 over an object store reads where it lies.
 
+`ScanIcebergCatalog(ctx, &ursus.IcebergCatalog{URI: "http://localhost:8181"},
+"db.events")` reads a table through an Iceberg REST catalog. Authentication is your
+`http.Client`'s, through its RoundTripper. `Storage` maps a table's location (and the
+catalog's vended config) to the `fs.FS` its files are read in. Writing through a
+catalog is not done yet.
+
 Not yet: format v3's deletion vectors are refused, as are data files in Avro or ORC; a field nested in a struct, list or map is matched by name.
 
 ## From object storage

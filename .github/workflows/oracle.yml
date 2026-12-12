@@ -162,3 +162,50 @@ jobs:
         env:
           URSUS_ICEBERG_DIR: ${{ runner.temp }}/iceberg
         run: go test -count=1 -v -run '^TestIceberg(Tables|Pruning)ForPyiceberg$' .
+
+  iceberg-rest:
+    # Step 573: Iceberg's REST catalog fixture, its warehouse a local directory, serves
+    # tables pyiceberg 0.12.0 writes through it; ursus reads each through the catalog
+    # with ScanIcebergCatalog and holds it to pyiceberg's reading.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GOEXPERIMENT: simd
+      GOAMD64: v3
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.0'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: bench/scripts/oracle/requirements.txt
+
+      - run: pip install -r bench/scripts/oracle/requirements.txt
+
+      - name: Iceberg's REST catalog fixture
+        run: |
+          wh="$RUNNER_TEMP/rest/warehouse"
+          mkdir -p "$wh"
+          docker run -d --name rest -p 8181:8181 -v "$wh:$wh" -e CATALOG_WAREHOUSE="file://$wh" \
+            apache/iceberg-rest-fixture:1.9.1
+          for i in $(seq 90); do curl -sf http://localhost:8181/v1/config > /dev/null && break; sleep 2; done
+          curl -sf http://localhost:8181/v1/config
+
+      # As root: the fixture, root in its container, makes each table's directories,
+      # and pyiceberg writes its data files into them.
+      - name: pyiceberg writes tables through the catalog
+        run: sudo -E env "PATH=$PATH" python -m bench.scripts.oracle.iceberg_rest http://localhost:8181 "${{ runner.temp }}/rest"
+
+      - name: ursus reads each table through the catalog as pyiceberg does
+        env:
+          URSUS_ICEBERG_REST_DIR: ${{ runner.temp }}/rest
+        run: go test -count=1 -v -run '^TestIcebergRESTForPyiceberg$' .
+
+      - name: The fixture's log
+        if: failure()
+        run: docker logs rest 2>&1 | tail -100
