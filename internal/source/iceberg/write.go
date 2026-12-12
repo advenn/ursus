@@ -40,7 +40,7 @@ import (
 // A table of a path is laid out as Hadoop's catalog lays one, and Spark's: its
 // metadata/ holds v<N>.metadata.json and version-hint.text. A table whose metadata
 // files are named otherwise is a catalog's, which holds its pointer, and is refused.
-// Format v2 is written; a v1 or v3 table, and a partitioned one, are refused.
+// Format v2 is written; a v1 or v3 table is refused.
 
 // ErrCommitConflict is wrapped by the error of a commit another writer's commit came
 // before.
@@ -67,7 +67,11 @@ type Write struct {
 	DataPath string
 	// Overwrite replaces the table's rows with the written ones (step 569).
 	Overwrite bool
-	dataURI   string
+	// ReplacePartitions replaces the rows of each partition written to with the
+	// written ones, and keeps the others' (step 571); an unpartitioned table's one
+	// partition is the table, which it overwrites.
+	ReplacePartitions bool
+	dataURI           string
 
 	part   []partField // the spec it partitions by, none for an unpartitioned table
 	specID int
@@ -337,6 +341,7 @@ func widens(from, to dtype.DataType) bool {
 // change is what a commit does to the table, for its snapshot's summary.
 type change struct {
 	op                                      string
+	replace                                 bool // of ReplacePartitions, its parent's other files kept
 	addedFiles, addedRows, addedSize        int64
 	deletedFiles, deletedRows, deletedOther int64
 }
@@ -345,26 +350,33 @@ type change struct {
 // of the parent snapshot's manifests and it, and the next metadata version. With
 // Overwrite, the parent's live files are not carried over but marked deleted, data
 // and delete files alike, in manifests of their own (step 569): the snapshot holds the
-// written rows alone, and its parents keep theirs.
+// written rows alone, and its parents keep theirs. With ReplacePartitions, those of
+// the partitions written to are, and the others are kept (step 571).
 //
 // A file of no rows is removed and adds nothing: an append of none makes no snapshot,
-// a new table is committed all the same, and an overwrite of none empties the table.
+// a new table is committed all the same, and an overwrite of none empties the table;
+// a replacement of a partitioned table's partitions of none replaces none.
 // On any failure the files the commit wrote are removed, and on a commit another
 // came before, the error wraps ErrCommitConflict.
 func (w *Write) Commit(ctx context.Context) (err error) {
-	var written []string
+	var made []string // the manifests and list written, removed on failure
 	defer func() {
 		if err != nil {
 			for _, f := range w.files {
 				os.Remove(f.path)
 			}
-			for _, p := range written {
+			for _, p := range made {
 				os.Remove(p)
 			}
 		}
 	}()
+	// An unpartitioned table's one partition is the table: its partitions replaced,
+	// it is overwritten, as Iceberg's ReplacePartitions does it.
+	overwrite := w.Overwrite || (w.ReplacePartitions && !w.Partitioned())
+	replace := w.ReplacePartitions && w.Partitioned() && !w.Overwrite
 	var ms []map[string]any
 	var rows, size int64
+	written := map[string]bool{} // the partitions written to, by tupleKey
 	for _, f := range w.files {
 		m, err := dataMetrics(f, w)
 		if err != nil {
@@ -374,10 +386,12 @@ func (w *Write) Commit(ctx context.Context) (err error) {
 			os.Remove(f.path)
 		} else {
 			ms, rows, size = append(ms, m), rows+n, size+m["file_size_in_bytes"].(int64)
+			written[tupleKey(f.values)] = true
 		}
 	}
 	if rows == 0 {
-		if !w.Overwrite || numberOf(w.meta["current-snapshot-id"]) <= 0 {
+		// No partition written to is none replaced: as an append of none.
+		if !overwrite || numberOf(w.meta["current-snapshot-id"]) <= 0 {
 			if !w.created {
 				return nil
 			}
@@ -388,14 +402,19 @@ func (w *Write) Commit(ctx context.Context) (err error) {
 	seq := numberOf(w.meta["last-sequence-number"]) + 1
 	ch := change{op: "append"}
 	var entries []map[string]any
-	if w.Overwrite {
+	if overwrite || replace {
 		ch.op = "overwrite"
-		dels, paths, err := w.deletedManifests(ctx, snapID, seq, &ch)
-		written = append(written, paths...)
+		var drop func([]any) bool
+		if replace {
+			ch.replace = true
+			drop = func(values []any) bool { return written[tupleKey(values)] }
+		}
+		rewritten, paths, err := w.replacedManifests(ctx, snapID, seq, &ch, drop)
+		made = append(made, paths...)
 		if err != nil {
 			return err
 		}
-		entries = dels
+		entries = rewritten
 	} else if entries, err = w.parentManifests(ctx); err != nil {
 		return err
 	}
@@ -404,7 +423,7 @@ func (w *Write) Commit(ctx context.Context) (err error) {
 		if err != nil {
 			return err
 		}
-		written = append(written, manifestPath)
+		made = append(made, manifestPath)
 		ch.addedFiles, ch.addedRows, ch.addedSize = int64(len(ms)), rows, size
 		entries = append(entries, map[string]any{
 			"manifest_path": w.uriOf(manifestPath), "manifest_length": manifestLen, "partition_spec_id": int32(w.specID),
@@ -418,26 +437,39 @@ func (w *Write) Commit(ctx context.Context) (err error) {
 	if err := w.writeList(listPath, snapID, seq, entries); err != nil {
 		return err
 	}
-	written = append(written, listPath)
+	made = append(made, listPath)
 	w.addSnapshot(snapID, seq, w.uriOf(listPath), ch)
 	return w.commitMetadata(ctx)
 }
 
-// deletedManifests is the manifest list entries of manifests marking every live file
-// of the parent snapshot deleted by snapshot snapID, of sequence number seq: one
-// manifest of its data files, one of its delete files, each entry its file's record as
-// its manifest gives it, with its own sequence numbers. paths are the manifests
-// written, for the caller to remove on failure.
-func (w *Write) deletedManifests(ctx context.Context, snapID, seq int64, ch *change) ([]map[string]any, []string, error) {
+// replacedManifests is the manifest list entries of a commit that replaces rows,
+// snapshot snapID of sequence number seq: each live file of the parent snapshot's
+// manifests that drop holds of its partition's values, in the spec's order, is marked
+// deleted by snapID, data and delete files alike, and each other live file of a
+// manifest it drops one of is kept as an existing file, each with its own sequence
+// numbers, in manifests of their own, one of data files and one of delete files, as
+// Iceberg's ReplacePartitions rewrites them (step 571). A manifest it drops none of is
+// carried over as it is, and one of no live file left out. A nil drop drops every file
+// (step 569) and refuses a manifest of another spec than the table's; else such a
+// manifest, whose partitions are not the spec's, is carried over. paths are the
+// manifests written, for the caller to remove on failure.
+func (w *Write) replacedManifests(ctx context.Context, snapID, seq int64, ch *change, drop func([]any) bool) ([]map[string]any, []string, error) {
 	parents, err := w.parentManifests(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	var data, deletes []map[string]any
-	var dataRows, deleteRows int64
+	var out []map[string]any
+	var kept [2][]map[string]any // the entries rewritten: of data files, of delete files
 	for _, pm := range parents {
 		path := pm["manifest_path"].(string)
+		if pm["added_files_count"].(int32)+pm["existing_files_count"].(int32) == 0 {
+			continue // its entries are deleted ones, its own snapshot's
+		}
 		if pm["partition_spec_id"].(int32) != int32(w.specID) {
+			if drop != nil {
+				out = append(out, pm)
+				continue
+			}
 			return nil, nil, uerr.New(uerr.KindUnsupported, "sink_iceberg",
 				"%s is of partition spec %d, and the table's is %d; ursus overwrites a table of one spec",
 				path, pm["partition_spec_id"], w.specID)
@@ -446,6 +478,8 @@ func (w *Write) deletedManifests(ctx context.Context, snapID, seq int64, ch *cha
 		if err != nil {
 			return nil, nil, err
 		}
+		var mine [2][]map[string]any
+		dropped := false
 		err = func() error {
 			defer release(recs)
 			for _, rec := range recs {
@@ -454,6 +488,7 @@ func (w *Write) deletedManifests(ctx context.Context, snapID, seq int64, ch *cha
 				if status == nil || !ok {
 					return notManifest(path, "status and data_file")
 				}
+				snaps := column(rec, "snapshot_id")
 				seqs, fseqs := column(rec, "sequence_number"), column(rec, "file_sequence_number")
 				for i := range int(rec.NumRows()) {
 					switch s := intAt(status, i); {
@@ -475,20 +510,25 @@ func (w *Write) deletedManifests(ctx context.Context, snapID, seq int64, ch *cha
 						vals[j] = part[p.Name]
 					}
 					file["partition"] = w.partitionRecord(vals)
-					// A sequence number of none is the manifest's, as a reader inherits it.
-					inherit := func(a arrow.Array) int64 {
+					// A number of none is the manifest's, as a reader inherits it.
+					inherit := func(a arrow.Array, of string) int64 {
 						if a != nil && !a.IsNull(i) {
 							return intAt(a, i)
 						}
-						return pm["sequence_number"].(int64)
+						return pm[of].(int64)
 					}
-					e := map[string]any{"status": int32(2), "snapshot_id": snapID, "sequence_number": inherit(seqs),
-						"file_sequence_number": inherit(fseqs), "data_file": file}
-					if file["content"].(int32) == 0 {
-						data, dataRows = append(data, e), dataRows+file["record_count"].(int64)
-					} else {
-						deletes, deleteRows = append(deletes, e), deleteRows+file["record_count"].(int64)
+					// Status 0 is an existing file, 1 an added one, 2 a deleted one.
+					e := map[string]any{"status": int32(0), "snapshot_id": inherit(snaps, "added_snapshot_id"),
+						"sequence_number": inherit(seqs, "sequence_number"), "file_sequence_number": inherit(fseqs, "sequence_number"),
+						"data_file": file}
+					if drop == nil || drop(vals) {
+						e["status"], e["snapshot_id"], dropped = int32(2), snapID, true
 					}
+					k := 0
+					if file["content"].(int32) != 0 {
+						k = 1
+					}
+					mine[k] = append(mine[k], e)
 				}
 			}
 			return nil
@@ -496,30 +536,45 @@ func (w *Write) deletedManifests(ctx context.Context, snapID, seq int64, ch *cha
 		if err != nil {
 			return nil, nil, err
 		}
-	}
-	ch.deletedFiles, ch.deletedRows, ch.deletedOther = int64(len(data)), dataRows, int64(len(deletes))
-	var out []map[string]any
-	var paths []string
-	for _, k := range []struct {
-		content int32
-		name    string
-		entries []map[string]any
-		rows    int64
-	}{{0, "data", data, dataRows}, {1, "deletes", deletes, deleteRows}} {
-		if len(k.entries) == 0 {
+		if !dropped {
+			out = append(out, pm)
 			continue
 		}
+		kept[0], kept[1] = append(kept[0], mine[0]...), append(kept[1], mine[1]...)
+	}
+	var paths []string
+	for k, name := range []string{"data", "deletes"} {
+		if len(kept[k]) == 0 {
+			continue
+		}
+		var existing, deleted int32
+		var existingRows, deletedRows int64
+		minSeq := seq // of the live files, as Iceberg's writers take it; seq where none is
+		for _, e := range kept[k] {
+			n := e["data_file"].(map[string]any)["record_count"].(int64)
+			if e["status"].(int32) == 2 {
+				deleted, deletedRows = deleted+1, deletedRows+n
+			} else {
+				existing, existingRows = existing+1, existingRows+n
+				minSeq = min(minSeq, e["sequence_number"].(int64))
+			}
+		}
+		if k == 0 {
+			ch.deletedFiles, ch.deletedRows = ch.deletedFiles+int64(deleted), ch.deletedRows+deletedRows
+		} else {
+			ch.deletedOther += int64(deleted)
+		}
 		path := filepath.Join(w.dir, "metadata", newUUID()+"-m0.avro")
-		n, err := writeAvro(path, w.entrySchema(), w.manifestMeta(k.name), k.entries)
+		n, err := writeAvro(path, w.entrySchema(), w.manifestMeta(name), kept[k])
 		if err != nil {
 			return nil, paths, err
 		}
 		paths = append(paths, path)
 		out = append(out, map[string]any{
 			"manifest_path": w.uriOf(path), "manifest_length": n, "partition_spec_id": int32(w.specID),
-			"content": k.content, "sequence_number": seq, "min_sequence_number": seq, "added_snapshot_id": snapID,
-			"added_files_count": int32(0), "existing_files_count": int32(0), "deleted_files_count": int32(len(k.entries)),
-			"added_rows_count": int64(0), "existing_rows_count": int64(0), "deleted_rows_count": k.rows,
+			"content": int32(k), "sequence_number": seq, "min_sequence_number": minSeq, "added_snapshot_id": snapID,
+			"added_files_count": int32(0), "existing_files_count": existing, "deleted_files_count": deleted,
+			"added_rows_count": int64(0), "existing_rows_count": existingRows, "deleted_rows_count": deletedRows,
 			"partitions": w.summaries(), "key_metadata": nil,
 		})
 	}
@@ -1085,6 +1140,9 @@ func (w *Write) addSnapshot(snapID, seq int64, listURI string, ch change) {
 	if ch.deletedOther > 0 {
 		summary["removed-delete-files"] = n(ch.deletedOther)
 	}
+	if ch.replace {
+		summary["replace-partitions"] = "true"
+	}
 	snap := map[string]any{"snapshot-id": snapID, "sequence-number": seq, "timestamp-ms": now,
 		"manifest-list": listURI, "summary": summary, "schema-id": w.schema.ID}
 	cur := numberOf(w.meta["current-snapshot-id"])
@@ -1092,7 +1150,7 @@ func (w *Write) addSnapshot(snapID, seq int64, listURI string, ch change) {
 		snap["parent-snapshot-id"] = cur
 	}
 	switch {
-	case ch.op == "overwrite" || cur <= 0:
+	case (ch.op == "overwrite" && !ch.replace) || cur <= 0:
 		summary["total-records"], summary["total-data-files"], summary["total-delete-files"] =
 			n(ch.addedRows), n(ch.addedFiles), "0"
 	default:
@@ -1102,7 +1160,8 @@ func (w *Write) addSnapshot(snapID, seq int64, listURI string, ch change) {
 				continue
 			}
 			ps, _ := sm["summary"].(map[string]any)
-			for k, add := range map[string]int64{"total-records": ch.addedRows, "total-data-files": ch.addedFiles} {
+			for k, add := range map[string]int64{"total-records": ch.addedRows - ch.deletedRows,
+				"total-data-files": ch.addedFiles - ch.deletedFiles, "total-delete-files": -ch.deletedOther} {
 				if v, ok := ps[k].(string); ok {
 					if t, err := strconv.ParseInt(v, 10, 64); err == nil {
 						summary[k] = n(t + add)

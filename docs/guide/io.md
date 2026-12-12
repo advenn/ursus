@@ -225,8 +225,10 @@ pyiceberg read what it writes. Each write commits the next metadata version. Whe
 another writer committed first, it is refused with `ErrIcebergCommitConflict` and
 can be made again. `WithIcebergOverwrite()` replaces the table's rows instead, and
 time travel still reads the snapshots before. A partitioned table is written by its
-spec, under any of Iceberg's transforms, a file a partition. A table a catalog holds
-is refused for now.
+spec, under any of Iceberg's transforms, a file a partition.
+`WithIcebergOverwritePartitions()` replaces only the partitions the query writes to,
+as Spark's `overwritePartitions()`, and keeps the rest. A table a catalog holds is
+refused for now.
 
 Not yet: format v3's deletion vectors are refused, as are data files in Avro or ORC and
 tables in object storage; a field nested in a struct, list or map is matched by name.

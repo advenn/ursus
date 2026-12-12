@@ -19,7 +19,7 @@ Step numbers below point at those records.
 
 ## Unreleased — toward v0.9.1
 
-On master after v0.9.0: steps 568 to 570 so far, the first of I5 and I6, Iceberg's write half
+On master after v0.9.0: steps 568 to 571 so far, the first of I5 and I6, Iceberg's write half
 ([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
 
 ### Added
@@ -43,6 +43,15 @@ On master after v0.9.0: steps 568 to 570 so far, the first of I5 and I6, Iceberg
   overwrites, a table partitioned by identity, bucket, truncate, year, month, day,
   hour or void. Each row's partition values are computed as Iceberg's spec has them,
   and each partition is streamed to a data file of its own.
+- **Iceberg partitions overwritten alone** (571): `WithIcebergOverwritePartitions()`
+  replaces the rows of each partition the query writes to and keeps every other
+  partition's, as Spark's `overwritePartitions()` and pyiceberg's
+  `dynamic_partition_overwrite`. The replaced partitions' data and delete files are
+  marked deleted, kept for earlier snapshots. The other files of a manifest it
+  rewrites are kept as existing files, with their sequence numbers, so the deletes
+  that apply to them still do. An unpartitioned table is overwritten whole, as in
+  Iceberg's Java API. Spark checks it on a twin table: it replaces the twin's
+  partitions with the same rows, and the two tables read alike.
 
 ---
 

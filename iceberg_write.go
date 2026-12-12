@@ -23,7 +23,7 @@ var ErrIcebergCommitConflict = iceberg.ErrCommitConflict
 type IcebergSinkOption func(*icebergSinkCfg)
 
 type icebergSinkCfg struct {
-	overwrite bool
+	overwrite, partitions bool
 }
 
 // WithIcebergOverwrite replaces the table's rows with the query's, as Polars'
@@ -35,8 +35,22 @@ func WithIcebergOverwrite() IcebergSinkOption {
 	return func(c *icebergSinkCfg) { c.overwrite = true }
 }
 
+// WithIcebergOverwritePartitions replaces the rows of each partition the query
+// writes to with the query's, and keeps every other partition's, as Spark's
+// overwritePartitions and pyiceberg's dynamic_partition_overwrite: its snapshot marks
+// the files of those partitions deleted, data and delete files alike, keeps them for
+// the snapshots before it, and keeps the other partitions' files as they were. A
+// partition is the table's default spec's; a file of an earlier spec is kept. A
+// result of no rows writes to no partition and makes no snapshot. An unpartitioned
+// table's one partition is the table, which it overwrites, as WithIcebergOverwrite.
+// It and WithIcebergOverwrite are one or the other. New in 0.9.1.
+func WithIcebergOverwritePartitions() IcebergSinkOption {
+	return func(c *icebergSinkCfg) { c.partitions = true }
+}
+
 // SinkIceberg runs the query and appends its rows, or with WithIcebergOverwrite
-// replaces the table's rows with them, in the Apache Iceberg table at
+// replaces the table's rows with them, or with WithIcebergOverwritePartitions the
+// rows of the partitions it writes to, in the Apache Iceberg table at
 // location, a table of a path: its directory, whose metadata/ holds
 // v<N>.metadata.json and version-hint.text, as Hadoop's catalog and Spark's lay one
 // out. Where location holds no table, a new one is made of the frame's columns, of
@@ -72,6 +86,10 @@ func (lf *LazyFrame) SinkIceberg(ctx context.Context, location string, opts ...I
 	for _, o := range opts {
 		o(&icfg)
 	}
+	if icfg.overwrite && icfg.partitions {
+		return uerr.New(uerr.KindValue, "sink_iceberg",
+			"WithIcebergOverwrite and WithIcebergOverwritePartitions are one or the other")
+	}
 	// The write is planned on the query's schema. Where the schema fails, the query
 	// is compiled as it is, and fails the same way inside it, reported.
 	q, s := lf, (*Schema)(nil)
@@ -81,7 +99,7 @@ func (lf *LazyFrame) SinkIceberg(ctx context.Context, location string, opts ...I
 		if w, err = iceberg.PlanWrite(ctx, location, s); err != nil {
 			return err
 		}
-		w.Overwrite = icfg.overwrite
+		w.Overwrite, w.ReplacePartitions = icfg.overwrite, icfg.partitions
 		cols := make([]Expr, len(w.Columns))
 		ids = make([]ParquetFieldID, len(w.Columns))
 		for i, name := range w.Columns {
