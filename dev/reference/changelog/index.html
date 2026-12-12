@@ -4218,7 +4218,7 @@ rule and are the last.</p>
 Step numbers below point at those records.</p>
 <hr />
 <h2 id="unreleased-toward-v091">Unreleased — toward v0.9.1<a class="headerlink" href="#unreleased-toward-v091" title="Permanent link">&para;</a></h2>
-<p>On master after v0.9.0: steps 568 to 572 so far, I5 and the first of I6, Iceberg's write half
+<p>On master after v0.9.0: steps 568 to 573, I5 and I6, Iceberg's write half
 (<a href="https://github.com/advenn/ursus/blob/master/context_files/v0.9-scope.md"><code>v0.9-scope.md</code></a>).</p>
 <h3 id="added">Added<a class="headerlink" href="#added" title="Permanent link">&para;</a></h3>
 <ul>
@@ -4256,6 +4256,15 @@ Step numbers below point at those records.</p>
   under <code>dir</code>. So a table copied, embedded or mounted out of the storage it was
   written in reads where it lies, and an <code>fs.FS</code> over an object store reads one in
   it. Every Spark- and pyiceberg-made table in the oracle jobs is read both ways.</li>
+<li><strong>Iceberg REST catalogs</strong> (573): <code>ScanIcebergCatalog(ctx, &amp;IcebergCatalog{URI: …},
+  "db.events")</code> reads a table through a catalog of Iceberg's REST protocol. The
+  requests go over the caller's <code>http.Client</code>, which carries whatever authentication
+  the catalog asks for. The catalog's answer gives the table's metadata and location;
+  <code>IcebergCatalog.Storage</code> gives the <code>fs.FS</code> its files are read in, and receives the
+  catalog's config, vended credentials among them. A <code>file:</code> table needs no Storage.
+  A new oracle job runs Iceberg's own REST catalog fixture (1.9.1): pyiceberg writes
+  tables through it, one in a namespace of two levels, and ursus reads each as
+  pyiceberg does. Writing through a catalog is not done yet.</li>
 </ul>
 <h3 id="fixed">Fixed<a class="headerlink" href="#fixed" title="Permanent link">&para;</a></h3>
 <ul>

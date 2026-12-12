@@ -2011,6 +2011,11 @@ refused for now.</p>
 file the metadata names is read at its path below the table's location, whatever its
 scheme. So a table copied out of S3, embedded in a binary or served by an <code>fs.FS</code>
 over an object store reads where it lies.</p>
+<p><code>ScanIcebergCatalog(ctx, &amp;ursus.IcebergCatalog{URI: "http://localhost:8181"},
+"db.events")</code> reads a table through an Iceberg REST catalog. Authentication is your
+<code>http.Client</code>'s, through its RoundTripper. <code>Storage</code> maps a table's location (and the
+catalog's vended config) to the <code>fs.FS</code> its files are read in. Writing through a
+catalog is not done yet.</p>
 <p>Not yet: format v3's deletion vectors are refused, as are data files in Avro or ORC; a field nested in a struct, list or map is matched by name.</p>
 <h2 id="from-object-storage">From object storage<a class="headerlink" href="#from-object-storage" title="Permanent link">&para;</a></h2>
 <p>ursus has no S3 or GCS client of its own: each store wants its vendor's SDK, and ursus
