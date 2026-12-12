@@ -19,7 +19,7 @@ Step numbers below point at those records.
 
 ## Unreleased — toward v0.9.1
 
-On master after v0.9.0: steps 568 to 572 so far, I5 and the first of I6, Iceberg's write half
+On master after v0.9.0: steps 568 to 573, I5 and I6, Iceberg's write half
 ([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
 
 ### Added
@@ -58,6 +58,15 @@ On master after v0.9.0: steps 568 to 572 so far, I5 and the first of I6, Iceberg
   under `dir`. So a table copied, embedded or mounted out of the storage it was
   written in reads where it lies, and an `fs.FS` over an object store reads one in
   it. Every Spark- and pyiceberg-made table in the oracle jobs is read both ways.
+- **Iceberg REST catalogs** (573): `ScanIcebergCatalog(ctx, &IcebergCatalog{URI: …},
+  "db.events")` reads a table through a catalog of Iceberg's REST protocol. The
+  requests go over the caller's `http.Client`, which carries whatever authentication
+  the catalog asks for. The catalog's answer gives the table's metadata and location;
+  `IcebergCatalog.Storage` gives the `fs.FS` its files are read in, and receives the
+  catalog's config, vended credentials among them. A `file:` table needs no Storage.
+  A new oracle job runs Iceberg's own REST catalog fixture (1.9.1): pyiceberg writes
+  tables through it, one in a namespace of two levels, and ursus reads each as
+  pyiceberg does. Writing through a catalog is not done yet.
 
 ### Fixed
 
