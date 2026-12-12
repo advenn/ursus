@@ -2007,8 +2007,11 @@ spec, under any of Iceberg's transforms, a file a partition.
 <code>WithIcebergOverwritePartitions()</code> replaces only the partitions the query writes to,
 as Spark's <code>overwritePartitions()</code>, and keeps the rest. A table a catalog holds is
 refused for now.</p>
-<p>Not yet: format v3's deletion vectors are refused, as are data files in Avro or ORC and
-tables in object storage; a field nested in a struct, list or map is matched by name.</p>
+<p><code>ScanIcebergFS(ctx, fsys, "lake/events")</code> reads a table through any <code>fs.FS</code>. Each
+file the metadata names is read at its path below the table's location, whatever its
+scheme. So a table copied out of S3, embedded in a binary or served by an <code>fs.FS</code>
+over an object store reads where it lies.</p>
+<p>Not yet: format v3's deletion vectors are refused, as are data files in Avro or ORC; a field nested in a struct, list or map is matched by name.</p>
 <h2 id="from-object-storage">From object storage<a class="headerlink" href="#from-object-storage" title="Permanent link">&para;</a></h2>
 <p>ursus has no S3 or GCS client of its own: each store wants its vendor's SDK, and ursus
 takes on none. <code>ScanParquetFrom</code> reads through any <code>io.ReaderAt</code>
