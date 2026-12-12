@@ -3,7 +3,8 @@
 The oracle workflow's iceberg-deletes job runs this after TestIcebergSinkForSpark,
 which appends with SinkIceberg to a table Spark made and makes a table of its own,
 and lists each in DIR/sink_cases.json with a Parquet file of the rows it should
-hold. Each table is read by Spark 3.5.5 with Iceberg 1.9.1's runtime, through its
+hold. A table whose partitions ursus replaced has a twin, whose partitions Spark
+replaces with the same rows, and the rows the twin holds then are held to them too. Each table is read by Spark 3.5.5 with Iceberg 1.9.1's runtime, through its
 Hadoop catalog, and by pyiceberg 0.12.0 from its newest metadata file, and held to
 those rows.
 
@@ -33,6 +34,12 @@ def main(argv: list[str]) -> int:
         want_table = pq.read_table(c["want"])
         cols = want_table.column_names
         want = sorted(tuple(r[k] for k in cols) for r in want_table.to_pylist())
+        if c.get("twin"):
+            # Step 571: Spark replaces the twin's partitions with the rows ursus replaced
+            # the table's with, by overwritePartitions, and reads it as ursus's rows.
+            spark.read.parquet(c["rows"]).writeTo(f"local.db.{c['twin']}").overwritePartitions()
+            got = sorted(tuple(r) for r in spark.table(f"local.db.{c['twin']}").select(*cols).collect())
+            assert got == want, f"{c['name']}: Spark's overwritePartitions leaves {len(got)} rows, ursus's {len(want)}"
         got = sorted(tuple(r) for r in spark.table(f"local.db.{c['name']}").select(*cols).collect())
         assert got == want, f"{c['name']}: Spark reads {len(got)} rows, ursus wrote {len(want)}"
         meta = pathlib.Path(c["table"]) / "metadata"

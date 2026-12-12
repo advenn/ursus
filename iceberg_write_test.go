@@ -248,6 +248,10 @@ func TestIcebergSinkForSpark(t *testing.T) {
 		DB          string          `json:"db"`
 		SparkMade   made            `json:"spark_made"`
 		Partitioned map[string]made `json:"partitioned"`
+		Replace     struct {
+			made
+			Twin string `json:"twin"`
+		} `json:"replace"`
 	}
 	if err := json.Unmarshal(b, &sink); err != nil {
 		t.Fatal(err)
@@ -258,6 +262,8 @@ func TestIcebergSinkForSpark(t *testing.T) {
 		Table    string `json:"table"`
 		Want     string `json:"want"`
 		Filtered bool   `json:"filtered"`
+		Twin     string `json:"twin,omitempty"`
+		Rows     string `json:"rows,omitempty"`
 	}
 	var cases []sinkCase
 	check := func(name, table string, want *ursus.LazyFrame, writes []*ursus.LazyFrame, opts ...ursus.IcebergSinkOption) {
@@ -310,6 +316,22 @@ func TestIcebergSinkForSpark(t *testing.T) {
 			[]*ursus.LazyFrame{sparkRows(100, 130)})
 		cases[len(cases)-1].Filtered = true
 	}
+	// Step 571: replace_v2's partitions replaced, of kind a and null and a kind new,
+	// of January and February; the rows it keeps are those an anti join on its
+	// partitions' keys keeps. iceberg_check_writes.py replaces its twin's with the same
+	// rows by Spark's overwritePartitions and holds the twin to them too.
+	if sink.Replace.Twin == "" {
+		t.Fatal("sink.json names no table to replace the partitions of")
+	}
+	repl := replaceRows(30)
+	rowsPath := filepath.Join(dir, "replace_v2.rows.parquet")
+	if err := repl.SinkParquet(ctx, rowsPath); err != nil {
+		t.Fatal(err)
+	}
+	check("replace_v2", sink.Replace.Table,
+		replacedRows(ursus.ScanParquet(sink.Replace.Want), repl, ursus.Col("kind"), monthOf(ursus.Col("d"))),
+		[]*ursus.LazyFrame{repl}, ursus.WithIcebergOverwritePartitions())
+	cases[len(cases)-1].Twin, cases[len(cases)-1].Rows = sink.Replace.Twin, rowsPath
 	out, err := json.MarshalIndent(cases, "", " ")
 	if err != nil {
 		t.Fatal(err)
@@ -389,6 +411,21 @@ func TestSinkIcebergOverwrite(t *testing.T) {
 // sparkRows' columns and a spec of every transform SinkIceberg writes.
 func partitionedTable(t *testing.T) string {
 	t.Helper()
+	return specTable(t, `{"source-id":1,"field-id":1000,"name":"id_bucket","transform":"bucket[4]"},`+
+		`{"source-id":1,"field-id":1001,"name":"id_trunc","transform":"truncate[25]"},`+
+		`{"source-id":2,"field-id":1002,"name":"s_trunc","transform":"truncate[2]"},`+
+		`{"source-id":3,"field-id":1003,"name":"d_year","transform":"year"},`+
+		`{"source-id":3,"field-id":1004,"name":"d_month","transform":"month"},`+
+		`{"source-id":4,"field-id":1005,"name":"ts_day","transform":"day"},`+
+		`{"source-id":4,"field-id":1006,"name":"ts_hour","transform":"hour"},`+
+		`{"source-id":6,"field-id":1007,"name":"n","transform":"identity"},`+
+		`{"source-id":5,"field-id":1008,"name":"f_void","transform":"void"}`, 1008)
+}
+
+// specTable is a table of a path, of format v2 and no snapshot yet, of sparkRows'
+// columns, partitioned by the spec of fields, JSON, the last of field ID last.
+func specTable(t *testing.T, fields string, last int) string {
+	t.Helper()
 	dir := filepath.Join(t.TempDir(), "parts")
 	if err := os.MkdirAll(filepath.Join(dir, "metadata"), 0o755); err != nil {
 		t.Fatal(err)
@@ -399,17 +436,8 @@ func partitionedTable(t *testing.T) string {
 		`"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"},` +
 		`{"id":2,"name":"s","required":false,"type":"string"},{"id":3,"name":"d","required":false,"type":"date"},` +
 		`{"id":4,"name":"ts","required":false,"type":"timestamp"},{"id":5,"name":"f","required":false,"type":"double"},` +
-		`{"id":6,"name":"n","required":false,"type":"int"}]}],"default-spec-id":0,"last-partition-id":1008,` +
-		`"partition-specs":[{"spec-id":0,"fields":[` +
-		`{"source-id":1,"field-id":1000,"name":"id_bucket","transform":"bucket[4]"},` +
-		`{"source-id":1,"field-id":1001,"name":"id_trunc","transform":"truncate[25]"},` +
-		`{"source-id":2,"field-id":1002,"name":"s_trunc","transform":"truncate[2]"},` +
-		`{"source-id":3,"field-id":1003,"name":"d_year","transform":"year"},` +
-		`{"source-id":3,"field-id":1004,"name":"d_month","transform":"month"},` +
-		`{"source-id":4,"field-id":1005,"name":"ts_day","transform":"day"},` +
-		`{"source-id":4,"field-id":1006,"name":"ts_hour","transform":"hour"},` +
-		`{"source-id":6,"field-id":1007,"name":"n","transform":"identity"},` +
-		`{"source-id":5,"field-id":1008,"name":"f_void","transform":"void"}]}],` +
+		`{"id":6,"name":"n","required":false,"type":"int"}]}],"default-spec-id":0,` +
+		fmt.Sprintf(`"last-partition-id":%d,"partition-specs":[{"spec-id":0,"fields":[%s]}],`, last, fields) +
 		`"default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}],"properties":{},"current-snapshot-id":-1}`
 	for name, body := range map[string]string{"v1.metadata.json": meta, "version-hint.text": "1"} {
 		if err := os.WriteFile(filepath.Join(dir, "metadata", name), []byte(body), 0o644); err != nil {
@@ -480,4 +508,125 @@ func TestSinkIcebergPartitioned(t *testing.T) {
 		t.Fatalf("v4.metadata.json: %v, %d snapshots", err, len(meta.Snapshots))
 	}
 	ursustest.AssertFrameEqual(t, read(nil, ursus.WithIcebergSnapshot(meta.Snapshots[1].ID)), want(0, 60))
+}
+
+// replaceRows is n rows of replace_v2's columns, of ids from 1000: of kinds a, c and
+// null in turn, and dates of January and February, two days apart.
+func replaceRows(n int) *ursus.LazyFrame {
+	ids, kinds, valid, days, ns := make([]int64, n), make([]string, n), make([]bool, n), make([]int32, n), make([]int32, n)
+	day0 := int32(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Unix() / 86_400)
+	for k := range n {
+		ids[k], kinds[k], valid[k] = int64(1000+k), []string{"a", "c", ""}[k%3], k%3 != 2
+		days[k], ns[k] = day0+int32(2*k), int32(k)
+	}
+	return ursus.Frame(ursus.Values("id", ids), ursus.ValuesNullable("kind", kinds, valid), ursus.Values("d", days),
+		ursus.Values("n", ns)).WithColumns(ursus.Col("d").Cast(ursus.Date))
+}
+
+// monthOf is the months from year 0 of a date, a key of its month, apart from the
+// month transform's arithmetic.
+func monthOf(d ursus.Expr) ursus.Expr {
+	return d.Dt().Year().Mul(12).Add(d.Dt().Month())
+}
+
+// replacedRows is the rows a replacement of written's partitions leaves of before:
+// before's rows of a partition, its values keys, no row of written is of, then
+// written's; worked out by an anti join on the keys, nulls equal, apart from the code
+// that writes them.
+func replacedRows(before, written *ursus.LazyFrame, keys ...ursus.Expr) *ursus.LazyFrame {
+	named, on, names := make([]ursus.Expr, len(keys)), make([]ursus.Expr, len(keys)), make([]string, len(keys))
+	for i, k := range keys {
+		names[i] = fmt.Sprintf("partition key %d", i)
+		named[i], on[i] = k.Alias(names[i]), ursus.Col(names[i])
+	}
+	kept := before.WithColumns(named...).
+		Join(written.WithColumns(named...).Select(on...), ursus.JoinOn(on...), ursus.JoinHow(ursus.JoinAnti),
+			ursus.JoinNullsEqual(true)).
+		Drop(names...)
+	return ursus.Concat([]*ursus.LazyFrame{kept, written})
+}
+
+// TestSinkIcebergOverwritePartitions (step 571): a replacement of a partitioned
+// table's partitions, by identity(n) and month(d), null n among them, reads as the
+// rows an anti join on the partitions' keys keeps and its own, its parent snapshot as
+// before, its summary's total as the rows its files hold. A replacement of no rows
+// makes no snapshot; with WithIcebergOverwrite it is refused; and an unpartitioned
+// table's is an overwrite.
+func TestSinkIcebergOverwritePartitions(t *testing.T) {
+	ctx := t.Context()
+	loc := specTable(t, `{"source-id":6,"field-id":1000,"name":"n","transform":"identity"},`+
+		`{"source-id":3,"field-id":1001,"name":"d_month","transform":"month"}`, 1001)
+	for _, r := range [][2]int{{0, 60}, {60, 90}} {
+		if err := sparkRows(r[0], r[1]).SinkIceberg(ctx, loc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	collect := func(lf *ursus.LazyFrame) *ursus.DataFrame {
+		t.Helper()
+		df, err := lf.Sort(ursus.Asc(ursus.Col("id"))).Collect(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return df
+	}
+	read := func(at string, opts ...ursus.IcebergOption) *ursus.DataFrame {
+		t.Helper()
+		lf, err := ursus.ScanIceberg(ctx, at, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return collect(lf)
+	}
+	// The rows of ids 10 to 49 again, of ids of their own: the partitions of their n
+	// and months, null n among them, replaced, every other kept.
+	again := sparkRows(10, 50).WithColumns(ursus.Col("id").Add(int64(1000)))
+	if err := again.SinkIceberg(ctx, loc, ursus.WithIcebergOverwritePartitions()); err != nil {
+		t.Fatal(err)
+	}
+	want := collect(replacedRows(sparkRows(0, 90), again, ursus.Col("n"), monthOf(ursus.Col("d"))))
+	if h := want.Height(); h <= 40 || h >= 130 {
+		t.Fatalf("the replacement keeps %d rows: it is meant to replace some partitions and keep others", h-40)
+	}
+	ursustest.AssertFrameEqual(t, read(loc), want)
+
+	b, err := os.ReadFile(filepath.Join(loc, "metadata", "v4.metadata.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta struct {
+		Snapshots []struct {
+			ID      int64             `json:"snapshot-id"`
+			Summary map[string]string `json:"summary"`
+		} `json:"snapshots"`
+	}
+	if err := json.Unmarshal(b, &meta); err != nil || len(meta.Snapshots) != 3 {
+		t.Fatalf("v4.metadata.json: %v, %d snapshots", err, len(meta.Snapshots))
+	}
+	if s := meta.Snapshots[2].Summary; s["operation"] != "overwrite" || s["replace-partitions"] != "true" ||
+		s["total-records"] != fmt.Sprint(want.Height()) {
+		t.Fatalf("the replacement's summary: %v; its table holds %d rows", s, want.Height())
+	}
+	ursustest.AssertFrameEqual(t, read(loc, ursus.WithIcebergSnapshot(meta.Snapshots[1].ID)), collect(sparkRows(0, 90)))
+
+	if err := sparkRows(0, 0).SinkIceberg(ctx, loc, ursus.WithIcebergOverwritePartitions()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(loc, "metadata", "v5.metadata.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a replacement of no rows: v5.metadata.json, %v", err)
+	}
+	err = again.SinkIceberg(ctx, loc, ursus.WithIcebergOverwrite(), ursus.WithIcebergOverwritePartitions())
+	if !errors.Is(err, ursus.ErrValue) {
+		t.Fatalf("both overwrites: %v", err)
+	}
+
+	flat := filepath.Join(t.TempDir(), "flat")
+	for _, w := range []struct {
+		rows *ursus.LazyFrame
+		opts []ursus.IcebergSinkOption
+	}{{sinkRows(0, 20), nil}, {sinkRows(100, 110), []ursus.IcebergSinkOption{ursus.WithIcebergOverwritePartitions()}}} {
+		if err := w.rows.SinkIceberg(ctx, flat, w.opts...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ursustest.AssertFrameEqual(t, read(flat), collect(asWritten(sinkRows(100, 110))))
 }

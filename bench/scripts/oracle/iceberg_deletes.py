@@ -25,6 +25,8 @@ The tables:
   - eqpart_v2: partitioned by identity(kind), with an equality delete on n written in
     one partition, which leaves the other's equal rows.
   - dv_v3: format v3, deleted, so it holds a deletion vector. ursus refuses it.
+  - replace_v2: partitioned by kind and months(d), with position deletes, whose
+    partitions TestIcebergSinkForSpark replaces after it is read (step 571).
 """
 
 from __future__ import annotations
@@ -193,8 +195,28 @@ def main(argv: list[str]) -> int:
         append(table, cols, list(want.values()))
         done(table, cols, want)
         partitioned[table] = cases[-1]
+    # replace_v2 and replace_twin_v2 (step 571): two tables alike, partitioned by kind
+    # and months(d), merge-on-read, with position deletes in partitions a replacement
+    # of (a, January), (a, February), (null, January) and (null, February) reaches, and
+    # in ones it does not. TestIcebergSinkForSpark replaces replace_v2's partitions with
+    # SinkIceberg; iceberg_check_writes.py replaces the twin's with the same rows by
+    # Spark's overwritePartitions, and holds the two alike. replace_v2 is read first,
+    # as every case, by TestIcebergDeletesForSpark.
+    cols = [("id", "bigint"), ("kind", "string"), ("d", "date"), ("n", "int")]
+    for table in ("replace_v2", "replace_twin_v2"):
+        create(table, cols, MOR + ", 'write.spark.fanout.enabled'='true'", "kind, months(d)")
+        want = {i: (i, ["a", "b", None][i % 3], dt.date(2026, 1, 1) + dt.timedelta(days=3 * i), i % 10)
+                for i in range(60)}
+        append(table, cols, list(want.values()))
+        spark.sql(f"DELETE FROM local.db.{table} WHERE kind = 'a' AND id < 30")
+        want = {i: r for i, r in want.items() if not (r[1] == "a" and i < 30)}
+        spark.sql(f"UPDATE local.db.{table} SET n = -1 WHERE kind IS NULL AND id > 40")
+        want = {i: (r[0], r[1], r[2], -1) if r[1] is None and i > 40 else r for i, r in want.items()}
+        done(table, cols, want)
+    cases.pop()  # the twin, read by iceberg_check_writes.py alone
+    replace = dict(cases[-1], twin="replace_twin_v2")
     (out / "sink.json").write_text(json.dumps({"db": str(wh / "db"), "spark_made": spark_made,
-                                                "partitioned": partitioned}, indent=1))
+                                                "partitioned": partitioned, "replace": replace}, indent=1))
 
     (out / "cases.json").write_text(json.dumps(cases, indent=1))
     print(f"{len(cases)} tables under {out}")

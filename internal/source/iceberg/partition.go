@@ -155,12 +155,7 @@ func (w *Write) Partitions(b *data.Batch) ([]string, map[string][]any, error) {
 	for i := range rows {
 		sb.Reset()
 		for j := range w.part {
-			if v := vals[j][i]; v == nil {
-				sb.WriteString("\x00")
-			} else {
-				fmt.Fprintf(&sb, "\x01%v", v)
-			}
-			sb.WriteString("\x02")
+			keyPart(&sb, vals[j][i])
 		}
 		k := sb.String()
 		keys[i] = k
@@ -173,6 +168,28 @@ func (w *Write) Partitions(b *data.Batch) ([]string, map[string][]any, error) {
 		}
 	}
 	return keys, tuples, nil
+}
+
+// keyPart writes a partition value to a partition's key: a value as its length and
+// text, a null as "-", so no two tuples share a key.
+func keyPart(sb *strings.Builder, v any) {
+	if v == nil {
+		sb.WriteString("-;")
+		return
+	}
+	s := fmt.Sprint(v)
+	fmt.Fprintf(sb, "%d:%s;", len(s), s)
+}
+
+// tupleKey is the key of a partition of values, in the spec's order, as Partitions
+// keys its rows: a manifest entry's partition, read by toAvro, keyed as a written
+// row's of the same values.
+func tupleKey(values []any) string {
+	var sb strings.Builder
+	for _, v := range values {
+		keyPart(&sb, v)
+	}
+	return sb.String()
 }
 
 // rawValues is column c's values as a column of Iceberg type prim holds them, nil
