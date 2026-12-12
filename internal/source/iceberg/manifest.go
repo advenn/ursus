@@ -2,7 +2,7 @@ package iceberg
 
 import (
 	"context"
-	"os"
+	"io/fs"
 	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -25,7 +25,7 @@ import (
 
 // DataFile is a data file a snapshot holds, with what its manifest entry says of it.
 type DataFile struct {
-	Path  string // a local path
+	Path  string // its name in the table's storage (Table.Name): a local path, or a path in an fs.FS
 	URI   string // file_path as the manifest gives it, the name a position delete gives
 	Seq   int64  // its data sequence number, which decides the deletes that apply
 	Spec  int    // the ID of the partition spec it was written under; -1 where unknown
@@ -51,6 +51,7 @@ type DeleteFile struct {
 type Files struct {
 	Data    []DataFile
 	Deletes []DeleteFile
+	FS      fs.FS // the file system their paths are in, nil for the local one
 }
 
 // manifestRef is a manifest a snapshot holds: its content, data or deletes; the ID
@@ -71,7 +72,7 @@ func (t *Table) Files(ctx context.Context, s *Snapshot, sch *Schema) (*Files, er
 		manifests = append(manifests, manifestRef{path: m})
 	}
 	if s.ManifestList != "" {
-		recs, err := readAvro(ctx, s.ManifestList)
+		recs, err := t.readAvro(ctx, s.ManifestList)
 		if err != nil {
 			return nil, err
 		}
@@ -99,9 +100,9 @@ func (t *Table) Files(ctx context.Context, s *Snapshot, sch *Schema) (*Files, er
 		}
 	}
 	cols := columnsOf(sch)
-	out := &Files{}
+	out := &Files{FS: t.FS}
 	for _, m := range manifests {
-		recs, err := readAvro(ctx, m.path)
+		recs, err := t.readAvro(ctx, m.path)
 		if err != nil {
 			return nil, err
 		}
@@ -157,7 +158,7 @@ func (t *Table) manifestFiles(m manifestRef, recs []arrow.RecordBatch, cols map[
 				}
 			}
 			uri := fpath.ValueStr(i)
-			p, err := LocalPath(uri)
+			p, err := t.Name(uri)
 			if err != nil {
 				return err
 			}
@@ -275,16 +276,21 @@ func notManifest(path, what string) error {
 	return uerr.New(uerr.KindValue, "scan_iceberg", "%s has no %s: it is not an Iceberg manifest", path, what)
 }
 
-// readAvro is the records of the Avro file at uri.
+// readAvro is the records of the Avro file at uri, a local file.
 func readAvro(ctx context.Context, uri string) ([]arrow.RecordBatch, error) {
+	return (&Table{}).readAvro(ctx, uri)
+}
+
+// readAvro is the records of the Avro file at uri, in the table's storage.
+func (t *Table) readAvro(ctx context.Context, uri string) ([]arrow.RecordBatch, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	p, err := LocalPath(uri)
+	p, err := t.Name(uri)
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(p)
+	f, err := t.open(p)
 	if err != nil {
 		return nil, uerr.Wrap(err, uerr.KindIO, "scan_iceberg", "opening %s", uri)
 	}

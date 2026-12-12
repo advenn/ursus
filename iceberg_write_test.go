@@ -10,9 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/advenn/ursus"
@@ -629,4 +632,103 @@ func TestSinkIcebergOverwritePartitions(t *testing.T) {
 		}
 	}
 	ursustest.AssertFrameEqual(t, read(flat), collect(asWritten(sinkRows(100, 110))))
+}
+
+// TestScanIcebergFS (step 572): a partitioned table SinkIceberg wrote, appended to and
+// its partitions replaced, copied into an fstest.MapFS and its directory moved away,
+// reads through ScanIcebergFS as it read at its path: whole, filtered, at its first
+// snapshot, and from a metadata file named. A table its files are not below the
+// location of is refused, and so is a path no fs.FS has.
+func TestScanIcebergFS(t *testing.T) {
+	ctx := t.Context()
+	loc := partitionedTable(t)
+	for _, w := range []struct {
+		rows *ursus.LazyFrame
+		opts []ursus.IcebergSinkOption
+	}{{sparkRows(0, 40), nil}, {sparkRows(40, 60), nil},
+		{sparkRows(20, 30), []ursus.IcebergSinkOption{ursus.WithIcebergOverwritePartitions()}}} {
+		if err := w.rows.SinkIceberg(ctx, loc, w.opts...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := os.ReadFile(filepath.Join(loc, "metadata", "v4.metadata.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta struct {
+		Snapshots []struct {
+			ID int64 `json:"snapshot-id"`
+		} `json:"snapshots"`
+	}
+	if err := json.Unmarshal(b, &meta); err != nil || len(meta.Snapshots) != 3 {
+		t.Fatalf("v4.metadata.json: %v, %d snapshots", err, len(meta.Snapshots))
+	}
+	type read struct {
+		what, at, name string
+		opts           []ursus.IcebergOption
+		filter         *ursus.Expr
+	}
+	id25 := ursus.Col("id").Eq(int64(25))
+	reads := []read{{"whole", loc, "lake/parts", nil, nil}, {"id == 25", loc, "lake/parts", nil, &id25},
+		{"the first snapshot", loc, "lake/parts", []ursus.IcebergOption{ursus.WithIcebergSnapshot(meta.Snapshots[0].ID)}, nil},
+		{"v3.metadata.json", filepath.Join(loc, "metadata", "v3.metadata.json"), "lake/parts/metadata/v3.metadata.json", nil, nil}}
+	collect := func(r read, lf *ursus.LazyFrame, err error) *ursus.DataFrame {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", r.what, err)
+		}
+		if r.filter != nil {
+			lf = lf.Filter(*r.filter)
+		}
+		df, err := lf.Sort(ursus.Asc(ursus.Col("id"))).Collect(ctx)
+		if err != nil {
+			t.Fatalf("%s: %v", r.what, err)
+		}
+		return df
+	}
+	wants := make([]*ursus.DataFrame, len(reads))
+	for i, r := range reads {
+		lf, err := ursus.ScanIceberg(ctx, r.at, r.opts...)
+		wants[i] = collect(r, lf, err)
+	}
+	m := fstest.MapFS{}
+	err = filepath.WalkDir(loc, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(loc, p)
+		m[path.Join("lake/parts", filepath.ToSlash(rel))] = &fstest.MapFile{Data: b}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(loc, loc+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range reads {
+		lf, err := ursus.ScanIcebergFS(ctx, m, r.name, r.opts...)
+		got := collect(r, lf, err)
+		t.Logf("%s: %d rows", r.what, got.Height())
+		ursustest.AssertFrameEqual(t, got, wants[i])
+	}
+
+	var md map[string]any
+	if err := json.Unmarshal(m["lake/parts/metadata/v4.metadata.json"].Data, &md); err != nil {
+		t.Fatal(err)
+	}
+	md["location"] = "s3://elsewhere/parts"
+	if m["lake/parts/metadata/v4.metadata.json"].Data, err = json.Marshal(md); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ursus.ScanIcebergFS(ctx, m, "lake/parts"); !errors.Is(err, ursus.ErrUnsupported) {
+		t.Fatalf("files not below the table's location: %v", err)
+	}
+	if _, err := ursus.ScanIcebergFS(ctx, m, "/lake/parts"); !errors.Is(err, ursus.ErrValue) {
+		t.Fatalf("a rooted path: %v", err)
+	}
 }

@@ -19,7 +19,7 @@ Step numbers below point at those records.
 
 ## Unreleased — toward v0.9.1
 
-On master after v0.9.0: steps 568 to 571 so far, the first of I5 and I6, Iceberg's write half
+On master after v0.9.0: steps 568 to 572 so far, I5 and the first of I6, Iceberg's write half
 ([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
 
 ### Added
@@ -52,6 +52,20 @@ On master after v0.9.0: steps 568 to 571 so far, the first of I5 and I6, Iceberg
   that apply to them still do. An unpartitioned table is overwritten whole, as in
   Iceberg's Java API. Spark checks it on a twin table: it replaces the twin's
   partitions with the same rows, and the two tables read alike.
+- **Iceberg tables read through an `fs.FS`** (572): `ScanIcebergFS(ctx, fsys, dir)`
+  reads a table as `ScanIceberg` does, every file through `fsys`. A file's URI, of
+  any scheme (`s3://`, `file:`), is read at its path below the table's location,
+  under `dir`. So a table copied, embedded or mounted out of the storage it was
+  written in reads where it lies, and an `fs.FS` over an object store reads one in
+  it. Every Spark- and pyiceberg-made table in the oracle jobs is read both ways.
+
+### Fixed
+
+- **`file:` URIs in Iceberg tables are taken as written** (572). Their percent-escapes
+  were decoded, so a partition directory that Iceberg's writers escape on disk
+  (`s=x%2Fy`) was looked for under the wrong name. Java's writers and pyiceberg take
+  the path as written, and so does ursus now. A Spark table partitioned by values
+  like `x/y`, `a b` and `100%` is in the oracle job.
 
 ---
 

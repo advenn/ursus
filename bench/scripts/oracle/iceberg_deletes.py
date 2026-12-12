@@ -25,6 +25,8 @@ The tables:
   - eqpart_v2: partitioned by identity(kind), with an equality delete on n written in
     one partition, which leaves the other's equal rows.
   - dv_v3: format v3, deleted, so it holds a deletion vector. ursus refuses it.
+  - escaped_v2: partitioned by identity(s), of values escaped in its directories
+    (step 572).
   - replace_v2: partitioned by kind and months(d), with position deletes, whose
     partitions TestIcebergSinkForSpark replaces after it is read (step 571).
 """
@@ -162,6 +164,18 @@ def main(argv: list[str]) -> int:
     equality_delete("eqpart_v2", [("n", "int")], [(2,)], "eq-delete-n-in-b", partition="kind=b")
     want = {i: r for i, r in want.items() if not (r[1] == "b" and r[2] == 2)}
     done("eqpart_v2", cols, want)
+
+    # escaped_v2 (step 572): partitioned by identity(s), of values Iceberg's writers
+    # escape in a partition's directory (s=a+b, s=x%2Fy), which its manifests name as
+    # written; with a position delete in one of them.
+    cols = [("id", "bigint"), ("s", "string")]
+    create("escaped_v2", cols, MOR + ", 'write.spark.fanout.enabled'='true'", "s")
+    vals = ["a b", "x/y", "100%", "\u00fc", "a+b", "q=1&r", "%2F", None]
+    want = {i: (i, vals[i % len(vals)]) for i in range(48)}
+    append("escaped_v2", cols, list(want.values()))
+    spark.sql("DELETE FROM local.db.escaped_v2 WHERE s = 'x/y' AND id < 20")
+    want = {i: r for i, r in want.items() if not (r[1] == "x/y" and i < 20)}
+    done("escaped_v2", cols, want)
 
     # dv_v3: a deletion vector, which ursus refuses.
     cols = [("id", "bigint"), ("s", "string")]

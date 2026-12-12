@@ -3,6 +3,7 @@ package ursus
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"math"
 	"time"
 
@@ -55,8 +56,9 @@ func WithIcebergAsOf(t time.Time) IcebergOption {
 // reaching it only once its rows are numbered.
 //
 // Refused, as an unsupported error, until a later step reads them: v3's deletion
-// vectors, data files in Avro or ORC, and a table in object storage (s3:, gs:, abfs:)
-// rather than local files. A field nested in a struct, a list or a map is matched by name,
+// vectors and data files in Avro or ORC. A table in object storage (s3:, gs:, abfs:)
+// is read through ScanIcebergFS, over an fs.FS of the caller's. A field nested in a
+// struct, a list or a map is matched by name,
 // not by field ID; a decimal whose precision a file holds narrower than the table's
 // is refused. New in 0.9.0.
 func ScanIceberg(ctx context.Context, location string, opts ...IcebergOption) (*LazyFrame, error) {
@@ -68,6 +70,34 @@ func ScanIceberg(ctx context.Context, location string, opts ...IcebergOption) (*
 	if err != nil {
 		return nil, err
 	}
+	return scanIcebergTable(ctx, t, c, "iceberg table "+location)
+}
+
+// ScanIcebergFS reads the Apache Iceberg table at dir in fsys, as ScanIceberg reads
+// one at a path: dir is the table's directory, whose metadata/ holds its metadata
+// files, or one metadata file under it. Every file is read through fsys, data files
+// as ScanParquetFS reads them, through ReadAt where fsys's files have it.
+//
+// A table's metadata names its files by URIs under the table's location, s3://
+// or file: ones, as the writer saw them. Each is read at its path below that
+// location, under dir, whatever its scheme: a table copied, embedded or mounted out of
+// the storage it was written in reads where it lies, and an fs.FS over an object
+// store, the caller's own, reads a table in it. A file not below the location is
+// refused. New in 0.9.1.
+func ScanIcebergFS(ctx context.Context, fsys fs.FS, dir string, opts ...IcebergOption) (*LazyFrame, error) {
+	var c icebergCfg
+	for _, o := range opts {
+		o(&c)
+	}
+	t, err := iceberg.LoadFS(ctx, fsys, dir)
+	if err != nil {
+		return nil, err
+	}
+	return scanIcebergTable(ctx, t, c, "iceberg table "+dir)
+}
+
+// scanIcebergTable reads table t, as c asks, desc naming it.
+func scanIcebergTable(ctx context.Context, t *iceberg.Table, c icebergCfg, desc string) (*LazyFrame, error) {
 	snap, sch, err := t.Pick(c.snapshot, c.asOf)
 	if err != nil {
 		return nil, err
@@ -87,7 +117,16 @@ func ScanIceberg(ctx context.Context, location string, opts ...IcebergOption) (*
 	if len(fs.Data) == 0 {
 		return emptyFrame(schema), nil
 	}
-	return icebergFrame(&fs, schema, byID, "iceberg table "+location)
+	return icebergFrame(&fs, schema, byID, desc)
+}
+
+// icebergOpener opens the file at path in fsys, or the local file at path where
+// fsys is nil.
+func icebergOpener(fsys fs.FS, path string) parquet.Opener {
+	if fsys == nil {
+		return fileOpener(path)
+	}
+	return readerAtOpener(fsReaderAt(fsys, path), "")
 }
 
 // icebergPosition is the column a data file's row positions are numbered in, to meet
@@ -106,7 +145,7 @@ func icebergFrame(fs *iceberg.Files, schema *Schema, byID map[int32]string, desc
 	scanOf := func(files []iceberg.DataFile) *LazyFrame {
 		opens, names := make([]parquet.Opener, len(files)), make([]string, len(files))
 		for i, f := range files {
-			opens[i], names[i] = fileOpener(f.Path), f.Path
+			opens[i], names[i] = icebergOpener(fs.FS, f.Path), f.Path
 		}
 		o := parquet.DefaultOptions()
 		o.Evolve = parquet.Evolution{Schema: schema, InsertMissing: true, IgnoreExtra: true,
@@ -178,7 +217,7 @@ func icebergFrame(fs *iceberg.Files, schema *Schema, byID map[int32]string, desc
 			if err != nil {
 				return nil, err
 			}
-			dels := deleteScan(positions, ps, nil, desc).
+			dels := deleteScan(fs.FS, positions, ps, nil, desc).
 				Filter(Col("file_path").Eq(g.files[0].URI)).
 				Select(Col("pos").Alias(icebergPosition))
 			lf = lf.WithRowIndex(icebergPosition, 0).
@@ -204,7 +243,7 @@ func icebergFrame(fs *iceberg.Files, schema *Schema, byID map[int32]string, desc
 			if err != nil {
 				return nil, uerr.Wrap(err, uerr.KindValue, "scan_iceberg", "the equality delete %s", set[0].URI)
 			}
-			lf = lf.Join(deleteScan(set, ks, byID, desc), JoinOn(on...), JoinHow(JoinAnti), JoinNullsEqual(true))
+			lf = lf.Join(deleteScan(fs.FS, set, ks, byID, desc), JoinOn(on...), JoinHow(JoinAnti), JoinNullsEqual(true))
 		}
 		parts = append(parts, lf)
 	}
@@ -214,12 +253,13 @@ func icebergFrame(fs *iceberg.Files, schema *Schema, byID map[int32]string, desc
 	return Concat(parts), nil
 }
 
-// deleteScan reads delete files as schema s: position deletes by name, equality
-// deletes by field ID (byID), as their data files are read.
-func deleteScan(files []iceberg.DeleteFile, s *Schema, byID map[int32]string, desc string) *LazyFrame {
+// deleteScan reads delete files, in fsys or local ones where it is nil, as schema s:
+// position deletes by name, equality deletes by field ID (byID), as their data files
+// are read.
+func deleteScan(fsys fs.FS, files []iceberg.DeleteFile, s *Schema, byID map[int32]string, desc string) *LazyFrame {
 	opens, names := make([]parquet.Opener, len(files)), make([]string, len(files))
 	for i, f := range files {
-		opens[i], names[i] = fileOpener(f.Path), f.Path
+		opens[i], names[i] = icebergOpener(fsys, f.Path), f.Path
 	}
 	o := parquet.DefaultOptions()
 	o.Evolve = parquet.Evolution{Schema: s, IgnoreExtra: true, UpcastInts: true, UpcastFloats: true, ByFieldID: byID}

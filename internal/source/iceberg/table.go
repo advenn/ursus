@@ -11,8 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -31,6 +32,10 @@ const maxMetadataBytes = 256 << 20
 type Table struct {
 	Path string // the metadata file
 	Meta Metadata
+	// FS is the file system the table's files are read in, nil for the local one
+	// (step 572); root is the table's directory in it.
+	FS   fs.FS
+	root string
 }
 
 // Metadata is the part of a table's metadata file a scan reads.
@@ -121,19 +126,28 @@ type Field struct {
 }
 
 // LocalPath is uri as a path of the local file system: a file: URI's path, or uri
-// itself where it has no scheme. Any other scheme is refused: storage other than
-// local files is I6 of the scope.
+// itself where it has no scheme. The path is taken as written, as Iceberg's Java
+// writers and pyiceberg take it, not unescaped: a partition's directory they escape,
+// s=a%2Fb, is named so on disk (step 572). Any other scheme is refused: a table in
+// other storage is read through an fs.FS (LoadFS).
 func LocalPath(uri string) (string, error) {
-	u, err := url.Parse(uri)
-	if err != nil || u.Scheme == "" || (len(u.Scheme) == 1 && filepath.VolumeName(uri) != "") {
+	scheme, rest, ok := splitScheme(uri)
+	if !ok {
 		return uri, nil
 	}
-	if u.Scheme == "file" {
-		return u.Path, nil
+	if strings.EqualFold(scheme, "file") {
+		// file:/p, file:///p and file://host/p are each /p.
+		if strings.HasPrefix(rest, "//") {
+			rest = rest[2:]
+			if j := strings.IndexByte(rest, '/'); j > 0 {
+				rest = rest[j:]
+			}
+		}
+		return rest, nil
 	}
 	return "", uerr.New(uerr.KindUnsupported, "scan_iceberg",
-		"%s is in %s storage; ursus reads Iceberg tables from local files only", uri, u.Scheme).
-		Hint("object storage and catalogs are to come in a 0.9.x release")
+		"%s is in %s storage, and the table is read from local files", uri, scheme).
+		Hint("ScanIcebergFS reads a table through an fs.FS of yours, over object storage among others")
 }
 
 // metadataVersion matches a metadata file's name and its version: v3.metadata.json,
@@ -151,12 +165,37 @@ func Load(ctx context.Context, location string) (*Table, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !strings.HasSuffix(p, ".metadata.json") {
-		if p, err = currentMetadata(filepath.Join(p, "metadata")); err != nil {
+	return load(nil, p)
+}
+
+// LoadFS reads the table at name in fsys, as Load reads one at a path: a metadata
+// file, under the table's metadata/, or the table's directory. Its files are read in
+// fsys, each at its path below the table's location, as its metadata gives it, under
+// the table's directory (step 572): a table copied or mounted out of the storage it
+// was written in reads where it lies.
+func LoadFS(ctx context.Context, fsys fs.FS, name string) (*Table, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if fsys == nil || !fs.ValidPath(name) {
+		return nil, uerr.New(uerr.KindValue, "scan_iceberg", "%q in a file system of %T: no table's path", name, fsys).
+			Hint("a path in an fs.FS is slash-separated and unrooted, as fs.ValidPath has it")
+	}
+	return load(fsys, name)
+}
+
+// load reads the table at p, in fsys, or a local path where fsys is nil.
+func load(fsys fs.FS, p string) (*Table, error) {
+	root := p
+	if strings.HasSuffix(p, ".metadata.json") {
+		root = path.Dir(path.Dir(p))
+	} else {
+		var err error
+		if p, err = currentMetadata(fsys, joinIn(fsys, p, "metadata")); err != nil {
 			return nil, err
 		}
 	}
-	f, err := os.Open(p)
+	f, err := openIn(fsys, p)
 	if err != nil {
 		return nil, uerr.Wrap(err, uerr.KindIO, "scan_iceberg", "opening the table's metadata")
 	}
@@ -168,8 +207,87 @@ func Load(ctx context.Context, location string) (*Table, error) {
 	if len(b) > maxMetadataBytes {
 		return nil, uerr.New(uerr.KindValue, "scan_iceberg", "%s is larger than %d bytes", p, maxMetadataBytes)
 	}
-	return parse(p, b)
+	t, err := parse(p, b)
+	if err != nil {
+		return nil, err
+	}
+	t.FS, t.root = fsys, root
+	return t, nil
 }
+
+// openIn opens name in fsys, or the local file of path name where fsys is nil.
+func openIn(fsys fs.FS, name string) (fs.File, error) {
+	if fsys == nil {
+		return os.Open(name)
+	}
+	return fsys.Open(name)
+}
+
+// joinIn joins path elements as fsys's paths join, or the local file system's where
+// fsys is nil.
+func joinIn(fsys fs.FS, elem ...string) string {
+	if fsys == nil {
+		return filepath.Join(elem...)
+	}
+	return path.Join(elem...)
+}
+
+// Name is the name of the file of uri in the table's storage: its local path, or, in
+// an fs.FS, its path below the table's location under the table's directory, whatever
+// its scheme; a file not below the location is refused.
+func (t *Table) Name(uri string) (string, error) {
+	if t.FS == nil {
+		return LocalPath(uri)
+	}
+	rel, ok := below(t.Meta.Location, uri)
+	if !ok {
+		return "", uerr.New(uerr.KindUnsupported, "scan_iceberg",
+			"%s is not below the table's location, %s: through an fs.FS, a table's files are read below it", uri,
+			t.Meta.Location)
+	}
+	return path.Join(t.root, rel), nil
+}
+
+// below is uri's path below location, each taken as its host and path, so the
+// schemes s3: and s3a:, or file:/ and file:///, are one; false where uri is not below
+// it, or its path below it climbs out.
+func below(location, uri string) (string, bool) {
+	l, u := strings.TrimSuffix(hostPath(location), "/"), hostPath(uri)
+	if l == "" || !strings.HasPrefix(u, l+"/") {
+		return "", false
+	}
+	rel := path.Clean(u[len(l)+1:])
+	return rel, fs.ValidPath(rel) && rel != "."
+}
+
+// hostPath is a URI's host and path, as written, or a path without a scheme as it
+// is, slashed.
+func hostPath(uri string) string {
+	_, rest, ok := splitScheme(uri)
+	if !ok {
+		return filepath.ToSlash(uri)
+	}
+	return strings.TrimPrefix(rest, "//")
+}
+
+// splitScheme is uri's scheme and the rest of it, as written, not unescaped; false
+// for a path, a Windows one of a drive letter among them.
+func splitScheme(uri string) (scheme, rest string, ok bool) {
+	i := strings.IndexByte(uri, ':')
+	if i < 2 {
+		return "", "", false
+	}
+	for k, r := range uri[:i] {
+		letter := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z'
+		if !letter && (k == 0 || !(r >= '0' && r <= '9' || r == '+' || r == '-' || r == '.')) {
+			return "", "", false
+		}
+	}
+	return uri[:i], uri[i+1:], true
+}
+
+// open opens the file of name, as Name gives it, in the table's storage.
+func (t *Table) open(name string) (fs.File, error) { return openIn(t.FS, name) }
 
 // parse is the table whose metadata file, at p, holds b.
 func parse(p string, b []byte) (*Table, error) {
@@ -184,15 +302,27 @@ func parse(p string, b []byte) (*Table, error) {
 	return t, nil
 }
 
-// currentMetadata is the current metadata file in dir.
-func currentMetadata(dir string) (string, error) {
-	if b, err := os.ReadFile(filepath.Join(dir, "version-hint.text")); err == nil {
-		v := strings.TrimSpace(string(b))
+// currentMetadata is the current metadata file in dir, in fsys, or a local
+// directory where fsys is nil.
+func currentMetadata(fsys fs.FS, dir string) (string, error) {
+	var hint []byte
+	var ents []fs.DirEntry
+	var err error
+	if fsys == nil {
+		hint, _ = os.ReadFile(filepath.Join(dir, "version-hint.text"))
+	} else {
+		hint, _ = fs.ReadFile(fsys, path.Join(dir, "version-hint.text"))
+	}
+	if v := strings.TrimSpace(string(hint)); v != "" {
 		if _, err := strconv.Atoi(v); err == nil {
-			return filepath.Join(dir, "v"+v+".metadata.json"), nil
+			return joinIn(fsys, dir, "v"+v+".metadata.json"), nil
 		}
 	}
-	ents, err := os.ReadDir(dir)
+	if fsys == nil {
+		ents, err = os.ReadDir(dir)
+	} else {
+		ents, err = fs.ReadDir(fsys, dir)
+	}
 	if err != nil {
 		return "", uerr.Wrap(err, uerr.KindIO, "scan_iceberg", "listing the table's metadata")
 	}
@@ -210,7 +340,7 @@ func currentMetadata(dir string) (string, error) {
 		return "", uerr.New(uerr.KindIO, "scan_iceberg", "%s holds no metadata file", dir).
 			Hint("a table's location holds metadata/, with its metadata files")
 	}
-	return filepath.Join(dir, best), nil
+	return joinIn(fsys, dir, best), nil
 }
 
 // Pick returns the snapshot a scan reads and the schema it reads it in: the one of
