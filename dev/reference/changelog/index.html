@@ -4196,7 +4196,7 @@ rule and are the last.</p>
 Step numbers below point at those records.</p>
 <hr />
 <h2 id="unreleased-toward-v091">Unreleased — toward v0.9.1<a class="headerlink" href="#unreleased-toward-v091" title="Permanent link">&para;</a></h2>
-<p>On master after v0.9.0: steps 568 to 570 so far, the first of I5 and I6, Iceberg's write half
+<p>On master after v0.9.0: steps 568 to 571 so far, the first of I5 and I6, Iceberg's write half
 (<a href="https://github.com/advenn/ursus/blob/master/context_files/v0.9-scope.md"><code>v0.9-scope.md</code></a>).</p>
 <h3 id="added">Added<a class="headerlink" href="#added" title="Permanent link">&para;</a></h3>
 <ul>
@@ -4219,6 +4219,15 @@ Step numbers below point at those records.</p>
   overwrites, a table partitioned by identity, bucket, truncate, year, month, day,
   hour or void. Each row's partition values are computed as Iceberg's spec has them,
   and each partition is streamed to a data file of its own.</li>
+<li><strong>Iceberg partitions overwritten alone</strong> (571): <code>WithIcebergOverwritePartitions()</code>
+  replaces the rows of each partition the query writes to and keeps every other
+  partition's, as Spark's <code>overwritePartitions()</code> and pyiceberg's
+  <code>dynamic_partition_overwrite</code>. The replaced partitions' data and delete files are
+  marked deleted, kept for earlier snapshots. The other files of a manifest it
+  rewrites are kept as existing files, with their sequence numbers, so the deletes
+  that apply to them still do. An unpartitioned table is overwritten whole, as in
+  Iceberg's Java API. Spark checks it on a twin table: it replaces the twin's
+  partitions with the same rows, and the two tables read alike.</li>
 </ul>
 <hr />
 <h2 id="v090-2026-12-05">v0.9.0 — 2026-12-05<a class="headerlink" href="#v090-2026-12-05" title="Permanent link">&para;</a></h2>
