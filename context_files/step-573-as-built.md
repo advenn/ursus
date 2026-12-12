@@ -61,7 +61,8 @@ metadata's 256 MiB. A malformed identifier or URI is an `ErrValue`.
 - **The oracle job `iceberg-rest`** runs `apache/iceberg-rest-fixture:1.9.1`, its
   warehouse a local directory mounted at the same path (`docker run -v`).
   - `iceberg_rest.py` writes through it with pyiceberg 0.12.0, as root, since the
-    fixture, root in its container, makes the table directories. It writes
+    fixture's own user makes the table directories (in a warehouse made
+    world-writable). It writes
     `db.flat` (two appends, read whole and at its first snapshot) and
     `db.inner.parts` (two levels; identity(s) and day(d); an append and a delete).
   - `TestIcebergRESTForPyiceberg` reads each through the fixture and holds it to

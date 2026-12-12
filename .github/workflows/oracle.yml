@@ -189,15 +189,17 @@ jobs:
 
       - name: Iceberg's REST catalog fixture
         run: |
+          # The fixture runs as a user of its own, which makes the tables' directories.
           wh="$RUNNER_TEMP/rest/warehouse"
           mkdir -p "$wh"
+          chmod -R a+rwx "$RUNNER_TEMP/rest"
           docker run -d --name rest -p 8181:8181 -v "$wh:$wh" -e CATALOG_WAREHOUSE="file://$wh" \
             apache/iceberg-rest-fixture:1.9.1
           for i in $(seq 90); do curl -sf http://localhost:8181/v1/config > /dev/null && break; sleep 2; done
           curl -sf http://localhost:8181/v1/config
 
-      # As root: the fixture, root in its container, makes each table's directories,
-      # and pyiceberg writes its data files into them.
+      # As root: the fixture's user makes each table's directories, and pyiceberg
+      # writes its data files into them.
       - name: pyiceberg writes tables through the catalog
         run: sudo -E env "PATH=$PATH" python -m bench.scripts.oracle.iceberg_rest http://localhost:8181 "${{ runner.temp }}/rest"
 

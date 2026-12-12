@@ -108,13 +108,14 @@ func TestScanIcebergCatalog(t *testing.T) {
 
 	var mu sync.Mutex
 	location := "" // where set, the location the catalog's metadata gives
+	warehouse := "wh1"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		at := location
 		mu.Unlock()
 		switch r.URL.EscapedPath() {
 		case "/v1/config":
-			if r.URL.Query().Get("warehouse") != "wh1" {
+			if r.URL.Query().Get("warehouse") != warehouse {
 				w.WriteHeader(http.StatusBadRequest)
 				w.Write([]byte(`{"error":{"message":"which warehouse?","type":"BadRequestException","code":400}}`))
 				return
@@ -138,7 +139,7 @@ func TestScanIcebergCatalog(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	cat := &ursus.IcebergCatalog{URI: srv.URL + "/", Client: srv.Client(), Warehouse: "wh1"}
+	cat := &ursus.IcebergCatalog{URI: srv.URL + "/", Client: srv.Client(), Warehouse: warehouse}
 
 	collect := func(what string, lf *ursus.LazyFrame, err error) *ursus.DataFrame {
 		t.Helper()
