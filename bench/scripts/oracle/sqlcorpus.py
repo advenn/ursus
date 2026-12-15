@@ -200,6 +200,21 @@ def tables_pdsh() -> dict[str, pl.DataFrame]:
                       r.randint(0, 10) / 100, r.randint(0, 8) / 100, r.choice("ANR"), r.choice("FO"), ship, commit,
                       commit + datetime.timedelta(days=r.randint(-20, 40)), r.choice(["MAIL", "SHIP", "AIR", "AIR REG", "RAIL"]),
                       r.choice(["DELIVER IN PERSON", "NONE", "TAKE BACK RETURN"])))
+    # Rows chosen so that q8's and q19's filters keep some: the first suppliers in
+    # BRAZIL, and lines of three parts each of q19's OR's branches asks for.
+    supplier = supplier.with_columns(
+        pl.when(pl.col("s_suppkey") <= 4).then(2).otherwise(pl.col("s_nationkey")).cast(pl.Int32).alias("s_nationkey"))
+    branches = [("Brand#12", "SM CASE", 3, 5.0), ("Brand#23", "MED BAG", 7, 15.0), ("Brand#34", "LG BOX", 12, 25.0)]
+    for i, (brand, container, size, qty) in enumerate(branches):
+        part = part.with_columns(
+            pl.when(pl.col("p_partkey") == i + 1).then(pl.lit(brand)).otherwise(pl.col("p_brand")).alias("p_brand"),
+            pl.when(pl.col("p_partkey") == i + 1).then(pl.lit(container)).otherwise(pl.col("p_container")).alias("p_container"),
+            pl.when(pl.col("p_partkey") == i + 1).then(size).otherwise(pl.col("p_size")).cast(pl.Int32).alias("p_size"))
+        for j in range(4):
+            k = 10 * i + j
+            row = list(lines[k])
+            row[1], row[3], row[12], row[13] = i + 1, qty, "AIR", "DELIVER IN PERSON"
+            lines[k] = tuple(row)
     cols = ["l_orderkey", "l_partkey", "l_suppkey", "l_quantity", "l_extendedprice", "l_discount", "l_tax",
             "l_returnflag", "l_linestatus", "l_shipdate", "l_commitdate", "l_receiptdate", "l_shipmode", "l_shipinstruct"]
     lineitem = pl.DataFrame({c: [row[i] for row in lines] for i, c in enumerate(cols)}).with_columns(
