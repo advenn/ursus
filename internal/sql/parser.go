@@ -919,7 +919,7 @@ func (p *parser) primary() (Expr, error) {
 	case "DATE", "TIMESTAMP", "TIME", "TIMESTAMPTZ":
 		if u := p.peekAt(1); u.kind == tString {
 			p.next()
-			ty := &TypeName{P: t.pos, Name: w}
+			ty := &TypeName{P: t.pos, Name: w, Written: t.text, Builtin: builtinTypes[w]}
 			if w == "TIMESTAMPTZ" {
 				ty.Name = "TIMESTAMP WITH TIME ZONE"
 			}
@@ -1086,6 +1086,13 @@ var typeNames = map[string]string{
 	"TIMESTAMPTZ": "TIMESTAMP WITH TIME ZONE",
 }
 
+// builtinTypes are the type names PostgreSQL's grammar knows as types of its own.
+var builtinTypes = map[string]bool{
+	"INT": true, "INTEGER": true, "SMALLINT": true, "BIGINT": true, "REAL": true, "FLOAT": true,
+	"DECIMAL": true, "NUMERIC": true, "BOOLEAN": true, "VARCHAR": true, "CHAR": true, "CHARACTER": true,
+	"TIMESTAMP": true, "TIME": true,
+}
+
 func (p *parser) typeName() (*TypeName, error) {
 	t := p.peek()
 	if t.kind != tIdent && t.kind != tQIdent {
@@ -1096,6 +1103,8 @@ func (p *parser) typeName() (*TypeName, error) {
 	switch {
 	case w == "DOUBLE" && p.peek().is("PRECISION"):
 		p.next()
+		ty, err := p.typeParams(&TypeName{P: t.pos, Name: "DOUBLE", Written: "DOUBLE PRECISION", Builtin: true})
+		return ty, err
 	case w == "CHARACTER" && p.peek().is("VARYING"):
 		p.next()
 		w = "VARCHAR"
@@ -1121,7 +1130,16 @@ func (p *parser) typeName() (*TypeName, error) {
 	if !ok {
 		return nil, Errorf(t.pos, uerr.KindUnsupported, "the type %s is not supported", t.text)
 	}
-	ty := &TypeName{P: t.pos, Name: name}
+	ty := &TypeName{P: t.pos, Name: name, Written: t.text, Builtin: builtinTypes[w]}
+	if w == "TIMESTAMPTZ" && !strings.EqualFold(t.text, "TIMESTAMPTZ") {
+		ty.Builtin = true // TIMESTAMP WITH TIME ZONE
+	}
+	return p.typeParams(ty)
+}
+
+// typeParams parses a type's parameters, (15, 2), and what may follow its name.
+func (p *parser) typeParams(ty *TypeName) (*TypeName, error) {
+	name := ty.Name
 	if p.acceptOp("(") {
 		for {
 			u := p.peek()

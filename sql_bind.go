@@ -233,6 +233,10 @@ func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
 		if err != nil {
 			return nil, err
 		}
+		// A result of no type, a NULL alone, is DuckDB's INTEGER.
+		if dt, err := typeOf(e, sc, o.expr); err == nil && dt.ID() == dtype.TypeNull {
+			e = e.Cast(dtype.Int32)
+		}
 		exprs = append(exprs, e.Alias(o.name))
 	}
 	var hidden []string
@@ -380,9 +384,17 @@ func (b *sqlBinder) expand(items []*sql.SelectItem, sc *sqlScope) ([]sqlOut, err
 	for _, it := range items {
 		if it.Star == nil {
 			o := sqlOut{expr: it.Expr, pos: it.P}
-			if it.Alias != nil {
+			switch ref, isRef := it.Expr.(*sql.ColumnRef); {
+			case it.Alias != nil:
 				o.name = it.Alias.Name
-			} else {
+			case isRef:
+				// A column is named as its table names it, not as the query
+				// writes it.
+				o.name = sql.Name(it.Expr)
+				if c, err := b.resolve(ref, sc); err == nil {
+					o.name = c.name
+				}
+			default:
 				o.name = sql.Name(it.Expr)
 			}
 			outs = append(outs, o)

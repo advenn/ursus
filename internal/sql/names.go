@@ -48,7 +48,12 @@ func printTo(sb *strings.Builder, e Expr, col func(*ColumnRef) string) {
 	case *StringLit:
 		sb.WriteString(quoteString(n.Value))
 	case *BoolLit:
-		sb.WriteString(strconv.FormatBool(n.Value))
+		// DuckDB reads TRUE as the string 't' cast to a BOOLEAN.
+		if n.Value {
+			sb.WriteString("CAST('t' AS BOOLEAN)")
+		} else {
+			sb.WriteString("CAST('f' AS BOOLEAN)")
+		}
 	case *NullLit:
 		sb.WriteString("NULL")
 	case *TypedLit:
@@ -60,6 +65,11 @@ func printTo(sb *strings.Builder, e Expr, col func(*ColumnRef) string) {
 	case *Param:
 		sb.WriteString("$" + strconv.Itoa(n.Index+1))
 	case *Unary:
+		if b, ok := n.X.(*Binary); ok && n.Op == "NOT" && negated[b.Op] != "" {
+			// DuckDB turns NOT of a comparison into the comparison's negation.
+			printTo(sb, &Binary{P: b.P, Op: negated[b.Op], L: b.L, R: b.R}, col)
+			return
+		}
 		switch {
 		case n.Op == "NOT":
 			sb.WriteString("(NOT ")
@@ -140,16 +150,17 @@ func printTo(sb *strings.Builder, e Expr, col func(*ColumnRef) string) {
 		}
 		sb.WriteString("))")
 	case *Case:
-		sb.WriteString("CASE")
+		sb.WriteString("CASE ")
 		for _, w := range n.Whens {
-			sb.WriteString(" WHEN ")
+			sb.WriteString(" WHEN (")
 			if n.Operand != nil {
 				printTo(sb, &Binary{Op: "=", L: n.Operand, R: w.Cond}, col)
 			} else {
 				printTo(sb, w.Cond, col)
 			}
-			sb.WriteString(" THEN ")
+			sb.WriteString(") THEN (")
 			printTo(sb, w.Then, col)
+			sb.WriteString(")")
 		}
 		sb.WriteString(" ELSE ")
 		if n.Else != nil {
@@ -172,7 +183,11 @@ func printTo(sb *strings.Builder, e Expr, col func(*ColumnRef) string) {
 		if n.Star && n.Name == "count" {
 			sb.WriteString("count_star()")
 		} else {
-			sb.WriteString(n.Name)
+			name := n.Name
+			if name == "coalesce" {
+				name = "COALESCE" // an operator of DuckDB's, not a function
+			}
+			sb.WriteString(name)
 			sb.WriteString("(")
 			if n.Distinct {
 				sb.WriteString("DISTINCT ")
@@ -212,8 +227,16 @@ func isNumber(e Expr) bool {
 	return false
 }
 
-// TypeString is a type as DuckDB prints it: DECIMAL(15,2), VARCHAR.
+// negated is each comparison's negation.
+var negated = map[string]string{"=": "!=", "!=": "=", "<": ">=", ">=": "<", ">": "<=", "<=": ">"}
+
+// TypeString is a type as DuckDB prints it in a name: a type of PostgreSQL's grammar
+// by DuckDB's name, DECIMAL(15,2), VARCHAR; another as written, quoted where a name
+// would be ("DATE", "DOUBLE").
 func TypeString(t *TypeName) string {
+	if !t.Builtin && t.Written != "" {
+		return quoteIdent(t.Written)
+	}
 	if len(t.Params) == 0 {
 		return t.Name
 	}
@@ -258,11 +281,11 @@ func quoteString(s string) string {
 }
 
 // quoteIdent is a name as DuckDB writes it: quoted where it is not a plain
-// identifier, or is a reserved word.
+// identifier of lower case, or is a reserved word.
 func quoteIdent(s string) string {
 	plain := s != ""
 	for i, r := range s {
-		if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || i > 0 && r >= '0' && r <= '9') {
+		if !(r == '_' || r >= 'a' && r <= 'z' || i > 0 && r >= '0' && r <= '9') {
 			plain = false
 			break
 		}

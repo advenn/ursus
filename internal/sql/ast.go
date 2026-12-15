@@ -212,11 +212,16 @@ type Func struct {
 	Filter   Expr
 }
 
-// TypeName is a type as written: DECIMAL(15, 2), VARCHAR, DATE. Name is upper case.
+// TypeName is a type: Name is DuckDB's (upper case), Params its parameters. Written
+// is its name as written, and Builtin whether PostgreSQL's grammar knows it as a
+// type of its own (INTEGER, DOUBLE PRECISION, VARCHAR), which DuckDB prints by its
+// own name; another (DATE, DOUBLE, HUGEINT) it prints as written.
 type TypeName struct {
-	P      Pos
-	Name   string
-	Params []int
+	P       Pos
+	Name    string
+	Params  []int
+	Written string
+	Builtin bool
 }
 
 func (n *ColumnRef) At() Pos  { return n.P }

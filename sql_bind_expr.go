@@ -773,8 +773,9 @@ func (b *sqlBinder) function(f *sql.Func, sc *sqlScope) (Expr, error) {
 		x, err := one()
 		return x.Log10(), err
 	case "sign":
+		// DuckDB's sign is a TINYINT, whatever its argument.
 		x, err := one()
-		return x.Sign(), err
+		return x.Sign().Cast(dtype.Int8), err
 	case "log":
 		// DuckDB's log of one argument is base 10; of two, log(b, x).
 		if err := args(1, 2); err != nil {
