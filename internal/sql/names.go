@@ -179,7 +179,8 @@ func printTo(sb *strings.Builder, e Expr, col func(*ColumnRef) string) {
 		}
 		printTo(sb, &Binary{Op: op, L: n.X, R: n.Pattern}, col)
 	case *Extract:
-		// DuckDB reads EXTRACT(year FROM d) as date_part('year', d).
+		// DuckDB reads EXTRACT(year FROM d) as the system's date_part('year', d).
+		sb.WriteString("main.")
 		printTo(sb, &Func{Name: "date_part", Args: []Expr{&StringLit{Value: n.Field}, n.X}}, col)
 	case *Cast:
 		if n.Try {
@@ -199,6 +200,9 @@ func printTo(sb *strings.Builder, e Expr, col func(*ColumnRef) string) {
 			switch {
 			case name == "coalesce":
 				name = "COALESCE" // an operator of DuckDB's, not a function
+			case name == "substring":
+				// The grammar reads every SUBSTRING( as the system's function.
+				name = `main."substring"`
 			case keywordFuncs[name]:
 				name = `"` + name + `"` // a keyword of the grammar, quoted
 			}
@@ -244,8 +248,8 @@ func isNumber(e Expr) bool {
 
 // keywordFuncs are the functions whose names are keywords of PostgreSQL's grammar,
 // which DuckDB quotes when it prints them.
-var keywordFuncs = map[string]bool{"substring": true, "nullif": true, "greatest": true, "least": true,
-	"left": true, "right": true, "trim": true, "position": true, "overlay": true}
+var keywordFuncs = map[string]bool{"nullif": true, "greatest": true, "least": true, "left": true, "right": true,
+	"year": true, "month": true, "day": true, "hour": true, "minute": true, "second": true}
 
 // negated is each comparison's negation.
 var negated = map[string]string{"=": "!=", "!=": "=", "<": ">=", ">=": "<", ">": "<=", "<=": ">"}
@@ -255,7 +259,9 @@ var negated = map[string]string{"=": "!=", "!=": "=", "<": ">=", ">=": "<", ">":
 // would be ("DATE", "DOUBLE").
 func TypeString(t *TypeName) string {
 	if !t.Builtin && t.Written != "" {
-		return quoteIdent(t.Written)
+		// DuckDB prints a type its grammar does not know by its own name, quoted,
+		// however it was written: ::double is CAST(x AS "DOUBLE").
+		return `"` + t.Name + `"`
 	}
 	if len(t.Params) == 0 {
 		return t.Name
