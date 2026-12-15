@@ -4318,6 +4318,18 @@ Step numbers below point at those records.</p>
   registered: no file, no table function. Every answer is DuckDB 1.5.5's, recorded
   in a new oracle group, <code>sqlcorpus</code>, and a fuzz target, <code>FuzzSQL</code>, parses, binds and
   runs what the fuzzer writes.</li>
+<li><strong>SQL joins, derived tables, WITH, LIKE and EXTRACT</strong> (577): <code>JOIN … ON</code> and
+  <code>USING</code> (inner, <code>LEFT</code>, <code>RIGHT</code>, <code>FULL</code>, <code>CROSS</code>), comma joins, self-joins by
+  alias, subqueries in FROM with a column-alias list, <code>WITH</code> (not <code>RECURSIVE</code>),
+  <code>LIKE</code>/<code>ILIKE</code> and their <code>NOT</code>, <code>EXTRACT(field FROM x)</code>, <code>date_part</code>, <code>year(x)</code>
+  and its kin, and <code>SUBSTRING(s FROM i FOR n)</code>. A comma join is ordered by WHERE's
+  equalities, each table joining those before it on every equality between them, so
+  PDS-H's eight-table queries plan no cross product; an equality every branch of an
+  OR shares is a key too (q19). An outer join's ON condition on its inner side
+  filters that side first; one on its outer side is refused by name. <code>SELECT *</code> over
+  <code>USING</code> gives the merged column once, where DuckDB gives it. PDS-H's q3, q5,
+  q7–q10, q12–q14 and q19 and h2o's j1–j5 are recorded answers of DuckDB 1.5.5 over
+  small tables of the bench's types.</li>
 </ul>
 <hr />
 <h2 id="v091-2026-12-15">v0.9.1 — 2026-12-15<a class="headerlink" href="#v091-2026-12-15" title="Permanent link">&para;</a></h2>
