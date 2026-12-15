@@ -17,10 +17,26 @@ Step numbers below point at those records.
 
 ---
 
-## Unreleased — toward v0.9.1
+## v0.9.1 — 2026-12-15
 
-On master after v0.9.0: steps 568 to 573, I5 and I6, Iceberg's write half
-([`v0.9-scope.md`](./context_files/v0.9-scope.md)).
+Everything since `v0.9.0` (2026-12-05): steps 568 to 573, released by step 574
+([`v0.9-scope.md`](./context_files/v0.9-scope.md)). This is Apache Iceberg's write
+half, I5: appends, overwrites and partition overwrites, to tables partitioned or not.
+It is also I6: a table read through an `fs.FS` and through a REST catalog. That
+completes v0.9's scope. Writing through a catalog, other catalogs' protocols, and
+format v3's deletion vectors are left for later. The API only adds: `api/v0.9.1.txt`
+lists 2,532 features, v0.9.0's 2,520 and 12 new. The tag is off master.
+
+### What a v0.9.0 user can trip on
+
+- **A `file:` URI in an Iceberg table is taken as written** (572): v0.9.0 decoded its
+  percent-escapes, as Java's writers and pyiceberg do not. A table whose files lie in
+  a directory with `%` in its name, as Iceberg's writers escape partition values on
+  disk (`s=x%2Fy`), now reads; a URI escaped by a writer that expects the decoding
+  now names another file.
+- **One more module in the build** (568): `SinkIceberg` writes manifests through
+  hamba/avro, imported directly now, which brings golang/snappy.
+- Every other table v0.9.0 read, it reads alike.
 
 ### Added
 
