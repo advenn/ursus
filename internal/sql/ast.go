@@ -235,6 +235,26 @@ type Extract struct {
 	X     Expr
 }
 
+// ScalarSub is a subquery as a value: (SELECT …).
+type ScalarSub struct {
+	P     Pos
+	Query *Query
+}
+
+// Exists is EXISTS (SELECT …); NOT EXISTS is a Unary NOT of it.
+type Exists struct {
+	P     Pos
+	Query *Query
+}
+
+// InSubquery is x [NOT] IN (SELECT …).
+type InSubquery struct {
+	P     Pos
+	X     Expr
+	Query *Query
+	Not   bool
+}
+
 // Case is CASE [operand] WHEN … THEN … [ELSE …] END.
 type Case struct {
 	P       Pos
@@ -295,6 +315,9 @@ func (n *Between) At() Pos    { return n.P }
 func (n *InList) At() Pos     { return n.P }
 func (n *Case) At() Pos       { return n.P }
 func (n *Like) At() Pos       { return n.P }
+func (n *ScalarSub) At() Pos  { return n.P }
+func (n *Exists) At() Pos     { return n.P }
+func (n *InSubquery) At() Pos { return n.P }
 func (n *Extract) At() Pos    { return n.P }
 func (n *Cast) At() Pos       { return n.P }
 func (n *Func) At() Pos       { return n.P }
@@ -316,6 +339,9 @@ func (*Between) expr()    {}
 func (*InList) expr()     {}
 func (*Case) expr()       {}
 func (*Like) expr()       {}
+func (*ScalarSub) expr()  {}
+func (*Exists) expr()     {}
+func (*InSubquery) expr() {}
 func (*Extract) expr()    {}
 func (*Cast) expr()       {}
 func (*Func) expr()       {}
@@ -351,6 +377,8 @@ func Children(e Expr) []Expr {
 		return []Expr{n.X}
 	case *Like:
 		return []Expr{n.X, n.Pattern}
+	case *InSubquery:
+		return []Expr{n.X} // a subquery's own expressions are not its parent's
 	case *Extract:
 		return []Expr{n.X}
 	case *Func:

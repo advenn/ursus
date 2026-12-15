@@ -867,8 +867,15 @@ func (p *parser) in() (Expr, error) {
 			if !p.peek().op("(") {
 				return nil, p.expected("(")
 			}
-			if u := p.peekAt(1); u.is("SELECT") || u.is("WITH") || u.is("FROM") || u.is("VALUES") {
-				return nil, unsupported(u.pos, "IN (subquery)")
+			if u := p.peekAt(1); u.is("SELECT") || u.is("WITH") {
+				q, err := p.subquery()
+				if err != nil {
+					return nil, err
+				}
+				l = &InSubquery{P: t.pos, X: l, Query: q, Not: not}
+				continue
+			} else if u.is("FROM") || u.is("VALUES") {
+				return nil, unsupported(u.pos, "IN ("+strings.ToUpper(u.text)+" …)")
 			}
 			p.next()
 			var list []Expr
@@ -1045,8 +1052,14 @@ func (p *parser) primary() (Expr, error) {
 		return &Param{P: t.pos, Index: n - 1}, nil
 	case tOp:
 		if t.op("(") {
-			if u := p.peekAt(1); u.is("SELECT") || u.is("WITH") || u.is("FROM") || u.is("VALUES") {
-				return nil, unsupported(u.pos, "a subquery")
+			if u := p.peekAt(1); u.is("SELECT") || u.is("WITH") {
+				q, err := p.subquery()
+				if err != nil {
+					return nil, err
+				}
+				return &ScalarSub{P: t.pos, Query: q}, nil
+			} else if u.is("FROM") || u.is("VALUES") {
+				return nil, unsupported(u.pos, "a subquery beginning with "+strings.ToUpper(u.text))
 			}
 			p.next()
 			e, err := p.expr()
@@ -1098,7 +1111,18 @@ func (p *parser) primary() (Expr, error) {
 		}
 		return &Cast{P: t.pos, X: x, Type: ty, Try: w == "TRY_CAST"}, p.expectOp(")")
 	case "EXISTS":
-		return nil, unsupported(t.pos, "EXISTS")
+		p.next()
+		if !p.peek().op("(") {
+			return nil, p.expected("( after EXISTS")
+		}
+		if u := p.peekAt(1); !(u.is("SELECT") || u.is("WITH")) {
+			return nil, p.expected("a query after EXISTS (")
+		}
+		q, err := p.subquery()
+		if err != nil {
+			return nil, err
+		}
+		return &Exists{P: t.pos, Query: q}, nil
 	case "INTERVAL":
 		return nil, unsupported(t.pos, "INTERVAL")
 	case "DATE", "TIMESTAMP", "TIME", "TIMESTAMPTZ":

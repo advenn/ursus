@@ -169,6 +169,23 @@ func printTo(sb *strings.Builder, e Expr, col func(*ColumnRef) string) {
 			sb.WriteString("NULL")
 		}
 		sb.WriteString(" END")
+	case *ScalarSub:
+		sb.WriteString("(")
+		sb.WriteString(QueryString(n.Query))
+		sb.WriteString(")")
+	case *Exists:
+		sb.WriteString("EXISTS(")
+		sb.WriteString(QueryString(n.Query))
+		sb.WriteString(")")
+	case *InSubquery:
+		sb.WriteString("(")
+		printTo(sb, n.X, col)
+		if n.Not {
+			sb.WriteString(" NOT")
+		}
+		sb.WriteString(" IN (")
+		sb.WriteString(QueryString(n.Query))
+		sb.WriteString("))")
 	case *Like:
 		op := "~~"
 		if n.ILike {
@@ -320,4 +337,104 @@ func quoteIdent(s string) string {
 		return s
 	}
 	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+}
+
+// QueryString is q as text: its clauses in order, each expression as String gives
+// it. It names a subquery, not to be run.
+func QueryString(q *Query) string {
+	var sb strings.Builder
+	if len(q.With) > 0 {
+		sb.WriteString("WITH ")
+		for i, c := range q.With {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString(quoteIdent(c.Name.Name) + " AS (" + QueryString(c.Query) + ")")
+		}
+		sb.WriteString(" ")
+	}
+	s := q.Body
+	sb.WriteString("SELECT ")
+	if s.Distinct {
+		sb.WriteString("DISTINCT ")
+	}
+	for i, it := range s.Items {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		switch {
+		case it.Star != nil && it.Star.Table != nil:
+			sb.WriteString(quoteIdent(it.Star.Table.Name) + ".*")
+		case it.Star != nil:
+			sb.WriteString("*")
+		default:
+			sb.WriteString(String(it.Expr))
+			if it.Alias != nil {
+				sb.WriteString(" AS " + quoteIdent(it.Alias.Name))
+			}
+		}
+	}
+	if len(s.From) > 0 {
+		sb.WriteString(" FROM ")
+		for i, it := range s.From {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			fromText(&sb, it)
+		}
+	}
+	if s.Where != nil {
+		sb.WriteString(" WHERE " + String(s.Where))
+	}
+	for i, g := range s.GroupBy {
+		if i == 0 {
+			sb.WriteString(" GROUP BY ")
+		} else {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(String(g))
+	}
+	if s.Having != nil {
+		sb.WriteString(" HAVING " + String(s.Having))
+	}
+	for i, o := range q.OrderBy {
+		if i == 0 {
+			sb.WriteString(" ORDER BY ")
+		} else {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(String(o.Expr))
+		if o.Desc {
+			sb.WriteString(" DESC")
+		}
+	}
+	if q.Limit != nil {
+		sb.WriteString(" LIMIT " + String(q.Limit))
+	}
+	if q.Offset != nil {
+		sb.WriteString(" OFFSET " + String(q.Offset))
+	}
+	return sb.String()
+}
+
+func fromText(sb *strings.Builder, it FromItem) {
+	switch n := it.(type) {
+	case *TableName:
+		sb.WriteString(quoteIdent(n.Name.Name))
+		if n.Alias != nil {
+			sb.WriteString(" AS " + quoteIdent(n.Alias.Name))
+		}
+	case *Subquery:
+		sb.WriteString("(" + QueryString(n.Query) + ")")
+		if n.Alias != nil {
+			sb.WriteString(" AS " + quoteIdent(n.Alias.Name))
+		}
+	case *Join:
+		fromText(sb, n.Left)
+		sb.WriteString(" " + n.Kind + " JOIN ")
+		fromText(sb, n.Right)
+		if n.On != nil {
+			sb.WriteString(" ON " + String(n.On))
+		}
+	}
 }
