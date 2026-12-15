@@ -73,7 +73,14 @@ func collectAggregates(e sql.Expr, out *[]*sql.Func) error {
 
 // typeOf is e's type over sc's schema; a refusal is placed at n, the SQL e binds.
 func typeOf(e Expr, sc *sqlScope, n sql.Node) (dtype.DataType, error) {
-	f, err := expr.Resolve(e.node(), sc.schema)
+	ns, err := expr.Expand(e.node(), sc.schema)
+	if err != nil {
+		return dtype.DataType{}, at(n, err)
+	}
+	if len(ns) != 1 {
+		return dtype.DataType{}, at(n, uerr.New(uerr.KindValue, "sql", "an expression of %d columns where one is wanted", len(ns)))
+	}
+	f, err := expr.Resolve(ns[0], sc.schema)
 	if err != nil {
 		return dtype.DataType{}, at(n, err)
 	}
@@ -85,7 +92,7 @@ func typeOf(e Expr, sc *sqlScope, n sql.Node) (dtype.DataType, error) {
 func at(n sql.Node, err error) error {
 	var se *sql.Error
 	var ue *uerr.Error
-	if err == nil || n == nil || errors.As(err, &se) || !errors.As(err, &ue) {
+	if err == nil || n == nil || errors.As(err, &se) || !errors.As(err, &ue) || ue.Kind == uerr.KindInternal {
 		return err
 	}
 	p := n.At()
@@ -314,7 +321,7 @@ func (b *sqlBinder) binary(n *sql.Binary, sc *sqlScope) (Expr, error) {
 	case "-":
 		return x.Sub(y), nil
 	case "*":
-		return x.Mul(y), nil
+		return b.mul(x, y, sc, n)
 	case "/":
 		return x.Div(y), nil
 	case "//":
@@ -340,6 +347,45 @@ func (b *sqlBinder) binary(n *sql.Binary, sc *sqlScope) (Expr, error) {
 		return x.Ge(y), nil
 	}
 	return Expr{}, sql.Errorf(n.P, uerr.KindUnsupported, "the operator %s is not supported", n.Op)
+}
+
+// mul is x*y, a product of decimals typed as DuckDB types it: its width the sum of
+// its operands', an integer's that of the DECIMAL DuckDB casts it to, and capped at
+// 18 where both operands fit in 18 digits (DuckDB multiplies them as int64s,
+// checking for overflow).
+func (b *sqlBinder) mul(x, y Expr, sc *sqlScope, n sql.Node) (Expr, error) {
+	p := x.Mul(y)
+	dt, err := typeOf(p, sc, n)
+	if err != nil || dt.ID() != dtype.TypeDecimal {
+		return p, nil
+	}
+	xt, err1 := typeOf(x, sc, n)
+	yt, err2 := typeOf(y, sc, n)
+	if err1 != nil || err2 != nil {
+		return p, nil
+	}
+	xw, yw := decimalWidth(xt), decimalWidth(yt)
+	if xw > 0 && yw > 0 && int(dt.Precision()) > 18 && max(xw, yw) <= 18 && dt.Scale() < 18 {
+		return p.Cast(dtype.Decimal(18, dt.Scale())), nil
+	}
+	return p, nil
+}
+
+// decimalWidth is the width of the DECIMAL DuckDB casts a value of dt to, or 0.
+func decimalWidth(dt dtype.DataType) int {
+	switch dt.ID() {
+	case dtype.TypeDecimal:
+		return int(dt.Precision())
+	case dtype.TypeInt8, dtype.TypeUint8:
+		return 3
+	case dtype.TypeInt16, dtype.TypeUint16:
+		return 5
+	case dtype.TypeInt32, dtype.TypeUint32:
+		return 10
+	case dtype.TypeInt64:
+		return 18
+	}
+	return 0
 }
 
 // text is x as a String, as || casts its operands.

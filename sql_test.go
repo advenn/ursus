@@ -82,7 +82,7 @@ func TestSQLRefusals(t *testing.T) {
 		{"COPY things TO 'x.csv'", ursus.ErrUnsupported, "COPY"},
 		{"SELECT * FROM 'x.parquet'", ursus.ErrUnsupported, "'x.parquet'"},
 		{"SELECT getenv('HOME') FROM things", ursus.ErrUnsupported, "getenv"},
-		{strings.Repeat("(", 300) + "1" + strings.Repeat(")", 300), ursus.ErrValue, ""},
+		{"SELECT " + strings.Repeat("(", 300) + "1" + strings.Repeat(")", 300), ursus.ErrValue, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.query[:min(len(tc.query), 40)], func(t *testing.T) {

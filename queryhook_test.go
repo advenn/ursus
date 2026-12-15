@@ -95,6 +95,10 @@ func TestEveryQueryIsReportedOnce(t *testing.T) {
 				}
 				break
 			}
+			if name == "SQL" && ft.In(j) == reflect.TypeFor[string]() {
+				args = append(args, reflect.ValueOf("SELECT * FROM self")) // a query, not a path
+				continue
+			}
 			args = append(args, arg(ft.In(j)))
 		}
 		out := fn.Call(args)
@@ -113,7 +117,8 @@ func TestEveryQueryIsReportedOnce(t *testing.T) {
 		return err, true
 	}
 
-	schemaOnly := map[string]bool{"CollectSchema": true, "Columns": true, "DTypes": true, "Explain": true, "Width": true}
+	schemaOnly := map[string]bool{"CollectSchema": true, "Columns": true, "DTypes": true, "Explain": true, "Width": true,
+		"SQL": true} // SQL binds a query, reading the schema; it runs none
 	var swept []string
 	typ := reflect.TypeFor[*ursus.LazyFrame]()
 	for i := range typ.NumMethod() {
