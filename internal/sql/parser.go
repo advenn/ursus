@@ -166,10 +166,29 @@ func statementWord(t token) string {
 
 func (p *parser) query() (*Query, error) {
 	t := p.peek()
+	var with []*CTE
+	if t.is("WITH") {
+		p.next()
+		if u := p.peek(); u.is("RECURSIVE") {
+			return nil, unsupported(u.pos, "WITH RECURSIVE")
+		}
+		for {
+			c, err := p.cte()
+			if err != nil {
+				return nil, err
+			}
+			with = append(with, c)
+			if !p.acceptOp(",") {
+				break
+			}
+		}
+		t = p.peek()
+		if !t.is("SELECT") {
+			return nil, p.expected("SELECT after WITH")
+		}
+	}
 	switch w := statementWord(t); w {
 	case "SELECT":
-	case "WITH":
-		return nil, unsupported(t.pos, "WITH")
 	case "FROM":
 		return nil, unsupported(t.pos, "a query beginning with FROM").Hint("begin it with SELECT")
 	case "VALUES":
@@ -187,7 +206,7 @@ func (p *parser) query() (*Query, error) {
 	if err != nil {
 		return nil, err
 	}
-	q := &Query{P: t.pos, Body: body}
+	q := &Query{P: t.pos, With: with, Body: body}
 	if u := p.peek(); u.is("UNION") || u.is("INTERSECT") || u.is("EXCEPT") {
 		return nil, unsupported(u.pos, strings.ToUpper(u.text))
 	}
@@ -239,6 +258,68 @@ func (p *parser) query() (*Query, error) {
 			return q, nil
 		}
 	}
+}
+
+// cte is one name [(columns)] AS (query) of WITH.
+func (p *parser) cte() (*CTE, error) {
+	t := p.peek()
+	if t.kind != tQIdent && (t.kind != tIdent || reserved[strings.ToUpper(t.text)]) {
+		return nil, p.expected("a name for WITH's query")
+	}
+	c := &CTE{P: t.pos, Name: p.ident()}
+	if p.peek().op("(") {
+		cols, err := p.identList()
+		if err != nil {
+			return nil, err
+		}
+		c.Columns = cols
+	}
+	if err := p.expect("AS"); err != nil {
+		return nil, err
+	}
+	if p.accept("NOT") {
+		if err := p.expect("MATERIALIZED"); err != nil {
+			return nil, err
+		}
+	} else {
+		p.accept("MATERIALIZED")
+	}
+	q, err := p.subquery()
+	if err != nil {
+		return nil, err
+	}
+	c.Query = q
+	return c, nil
+}
+
+// subquery is ( query ).
+func (p *parser) subquery() (*Query, error) {
+	if err := p.expectOp("("); err != nil {
+		return nil, err
+	}
+	if err := p.enter(); err != nil {
+		return nil, err
+	}
+	defer p.leave()
+	q, err := p.query()
+	if err != nil {
+		return nil, err
+	}
+	return q, p.expectOp(")")
+}
+
+// identList is ( name, name, … ).
+func (p *parser) identList() ([]*Ident, error) {
+	var out []*Ident
+	_, err := p.parenList(func() error {
+		t := p.peek()
+		if t.kind != tIdent && t.kind != tQIdent {
+			return p.expected("a name")
+		}
+		out = append(out, p.ident())
+		return nil
+	})
+	return out, err
 }
 
 func (p *parser) orderItem() (*OrderItem, error) {
@@ -317,18 +398,14 @@ func (p *parser) selectCore() (*Select, error) {
 	}
 	if p.accept("FROM") {
 		for {
-			tn, err := p.tableRef()
+			it, err := p.fromItem()
 			if err != nil {
 				return nil, err
 			}
-			s.From = append(s.From, tn)
+			s.From = append(s.From, it)
 			if !p.acceptOp(",") {
 				break
 			}
-		}
-		if u := p.peek(); u.is("JOIN") || u.is("INNER") || u.is("LEFT") || u.is("RIGHT") || u.is("FULL") ||
-			u.is("CROSS") || u.is("NATURAL") || u.is("SEMI") || u.is("ANTI") || u.is("ASOF") || u.is("POSITIONAL") {
-			return nil, unsupported(u.pos, "JOIN")
 		}
 	}
 	if p.accept("WHERE") {
@@ -489,11 +566,107 @@ func (p *parser) parenList(item func() error) (int, error) {
 	return n, p.expectOp(")")
 }
 
+// fromItem is an item of FROM and the joins that follow it.
+func (p *parser) fromItem() (FromItem, error) {
+	left, err := p.fromPrimary()
+	if err != nil {
+		return nil, err
+	}
+	for {
+		t := p.peek()
+		kind := ""
+		switch {
+		case t.is("JOIN"):
+			p.next()
+			kind = "INNER"
+		case t.is("INNER"):
+			p.next()
+			kind = "INNER"
+			if err := p.expect("JOIN"); err != nil {
+				return nil, err
+			}
+		case t.is("LEFT") || t.is("RIGHT") || t.is("FULL"):
+			p.next()
+			kind = strings.ToUpper(t.text)
+			if u := p.peek(); u.is("SEMI") || u.is("ANTI") || u.is("ASOF") {
+				return nil, unsupported(u.pos, strings.ToUpper(u.text)+" JOIN")
+			}
+			p.accept("OUTER")
+			if err := p.expect("JOIN"); err != nil {
+				return nil, err
+			}
+		case t.is("CROSS"):
+			p.next()
+			kind = "CROSS"
+			if err := p.expect("JOIN"); err != nil {
+				return nil, err
+			}
+		case t.is("NATURAL") || t.is("SEMI") || t.is("ANTI") || t.is("ASOF") || t.is("POSITIONAL"):
+			return nil, unsupported(t.pos, strings.ToUpper(t.text)+" JOIN")
+		default:
+			return left, nil
+		}
+		if err := p.enter(); err != nil {
+			return nil, err
+		}
+		right, err := p.fromPrimary()
+		p.leave()
+		if err != nil {
+			return nil, err
+		}
+		j := &Join{P: t.pos, Kind: kind, Left: left, Right: right}
+		if kind != "CROSS" {
+			switch {
+			case p.accept("ON"):
+				e, err := p.expr()
+				if err != nil {
+					return nil, err
+				}
+				j.On = e
+			case p.accept("USING"):
+				cols, err := p.identList()
+				if err != nil {
+					return nil, err
+				}
+				j.Using = cols
+			default:
+				return nil, p.expected("ON or USING")
+			}
+		}
+		left = j
+	}
+}
+
+// fromPrimary is a table or a subquery, with its alias.
+func (p *parser) fromPrimary() (FromItem, error) {
+	t := p.peek()
+	if t.op("(") {
+		if u := p.peekAt(1); !(u.is("SELECT") || u.is("WITH")) {
+			return nil, unsupported(t.pos, "a parenthesized join or a VALUES list in FROM")
+		}
+		q, err := p.subquery()
+		if err != nil {
+			return nil, err
+		}
+		sq := &Subquery{P: t.pos, Query: q}
+		alias, err := p.alias()
+		if err != nil {
+			return nil, err
+		}
+		sq.Alias = alias
+		if alias != nil && p.peek().op("(") {
+			if sq.Columns, err = p.identList(); err != nil {
+				return nil, err
+			}
+		}
+		return sq, nil
+	}
+	return p.tableRef()
+}
+
 func (p *parser) tableRef() (*TableName, error) {
 	t := p.peek()
 	switch {
-	case t.op("("):
-		return nil, unsupported(t.pos, "a subquery in FROM")
 	case t.kind == tString:
 		return nil, Errorf(t.pos, uerr.KindUnsupported, "reading a file from SQL is not supported").
 			Hint("register the file's frame with the SQLContext and name it")
@@ -518,7 +691,9 @@ func (p *parser) tableRef() (*TableName, error) {
 	}
 	tn.Alias = alias
 	if alias != nil && p.peek().op("(") {
-		return nil, unsupported(p.peek().pos, "a column-alias list")
+		if tn.Columns, err = p.identList(); err != nil {
+			return nil, err
+		}
 	}
 	if u := p.peek(); u.is("TABLESAMPLE") || u.is("USING") && p.peekAt(1).is("SAMPLE") {
 		return nil, unsupported(u.pos, "TABLESAMPLE")
@@ -711,7 +886,17 @@ func (p *parser) in() (Expr, error) {
 				return nil, err
 			}
 			l = &InList{P: t.pos, X: l, List: list, Not: not}
-		case t.is("LIKE") || t.is("ILIKE") || t.is("GLOB") || t.is("SIMILAR"):
+		case t.is("LIKE") || t.is("ILIKE"):
+			p.next()
+			pat, err := p.other()
+			if err != nil {
+				return nil, err
+			}
+			if u := p.peek(); u.is("ESCAPE") {
+				return nil, unsupported(u.pos, "LIKE … ESCAPE")
+			}
+			l = &Like{P: t.pos, X: l, Pattern: pat, Not: not, ILike: t.is("ILIKE")}
+		case t.is("GLOB") || t.is("SIMILAR"):
 			return nil, unsupported(t.pos, strings.ToUpper(t.text))
 		default:
 			if not {
@@ -961,16 +1146,28 @@ func (p *parser) nameOrCall() (Expr, error) {
 func (p *parser) call(name *Ident) (Expr, error) {
 	p.next() // (
 	f := &Func{P: name.P, Name: strings.ToLower(name.Name)}
-	switch f.Name {
-	case "extract", "substring", "position", "trim", "overlay":
-		// Their keyword forms (EXTRACT(year FROM d), SUBSTRING(s FROM 1 FOR 2)) come
-		// with the functions' own step.
-		return nil, unsupported(name.P, strings.ToUpper(f.Name))
-	}
 	if err := p.enter(); err != nil {
 		return nil, err
 	}
 	defer p.leave()
+	switch f.Name {
+	case "extract":
+		// EXTRACT(field FROM x), the field a name or a string.
+		t := p.next()
+		if t.kind != tIdent && t.kind != tString && t.kind != tQIdent {
+			return nil, Errorf(t.pos, uerr.KindValue, "expected EXTRACT's field, found %s", describe(t))
+		}
+		if err := p.expect("FROM"); err != nil {
+			return nil, err
+		}
+		x, err := p.expr()
+		if err != nil {
+			return nil, err
+		}
+		return &Extract{P: name.P, Field: strings.ToLower(t.text), X: x}, p.expectOp(")")
+	case "position", "trim", "overlay":
+		return nil, unsupported(name.P, strings.ToUpper(f.Name))
+	}
 	switch {
 	case p.peek().op("*"):
 		p.next()
@@ -991,6 +1188,23 @@ func (p *parser) call(name *Ident) (Expr, error) {
 				return nil, unsupported(p.peek().pos, "a named argument")
 			}
 			f.Args = append(f.Args, e)
+			if f.Name == "substring" && len(f.Args) == 1 && p.peek().is("FROM") {
+				// SUBSTRING(s FROM start [FOR length]): substring(s, start, length).
+				p.next()
+				start, err := p.expr()
+				if err != nil {
+					return nil, err
+				}
+				f.Args = append(f.Args, start)
+				if p.accept("FOR") {
+					n, err := p.expr()
+					if err != nil {
+						return nil, err
+					}
+					f.Args = append(f.Args, n)
+				}
+				break
+			}
 			if !p.acceptOp(",") {
 				break
 			}

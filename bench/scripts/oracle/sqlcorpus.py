@@ -20,6 +20,7 @@ from __future__ import annotations
 import datetime
 import decimal
 import random
+import re
 
 import polars as pl
 
@@ -131,6 +132,119 @@ def table_g1() -> pl.DataFrame:
     })
 
 
+def table_u() -> pl.DataFrame:
+    """u: a table to join t with: some keys of t's, some not, a null, a repeat."""
+    r = random.Random(5770)
+    n = 30
+    return pl.DataFrame({
+        "id": pl.Series([r.randint(-5, 45) if i % 7 else None for i in range(n)], dtype=pl.Int32),
+        "s": pl.Series([r.choice(["apple", "cat", "zeta", "new", None]) for _ in range(n)], dtype=pl.String),
+        "w": pl.Series([r.randint(0, 9) for _ in range(n)], dtype=pl.Int64),
+    })
+
+
+def tables_pdsh() -> dict[str, pl.DataFrame]:
+    """PDS-H's eight tables, small, their values chosen so each query's filters hold
+    for some rows: the bench's types, money a DOUBLE."""
+    r = random.Random(5771)
+    day = lambda: datetime.date(1992, 1, 1) + datetime.timedelta(days=r.randint(0, 2400))
+    regions = ["AFRICA", "AMERICA", "ASIA", "EUROPE", "MIDDLE EAST"]
+    nations = ["ALGERIA", "ARGENTINA", "BRAZIL", "CANADA", "EGYPT", "ETHIOPIA", "FRANCE", "GERMANY", "INDIA",
+               "INDONESIA", "IRAN", "IRAQ", "JAPAN", "JORDAN", "KENYA", "MOROCCO", "MOZAMBIQUE", "PERU", "CHINA",
+               "ROMANIA", "SAUDI ARABIA", "VIETNAM", "RUSSIA", "UNITED KINGDOM", "UNITED STATES"]
+    nreg = [0, 1, 1, 1, 4, 0, 3, 3, 2, 2, 4, 4, 2, 4, 0, 0, 0, 1, 2, 3, 4, 2, 3, 3, 1]
+    # Suppliers and customers in five nations, so that q5's, q7's and q8's
+    # nation filters keep rows: BRAZIL, FRANCE, GERMANY, INDIA, JAPAN.
+    few = [2, 6, 7, 8, 12]
+    words = ["almond", "green", "blue", "forest", "special", "requests", "pending", "ivory", "khaki"]
+    region = pl.DataFrame({"r_regionkey": pl.Series(range(5), dtype=pl.Int32), "r_name": regions})
+    nation = pl.DataFrame({"n_nationkey": pl.Series(range(25), dtype=pl.Int32), "n_name": nations,
+                           "n_regionkey": pl.Series(nreg, dtype=pl.Int32)})
+    ns, nc, np_, no, nl = 20, 50, 60, 200, 800
+    supplier = pl.DataFrame({"s_suppkey": pl.Series(range(1, ns + 1), dtype=pl.Int64),
+                             "s_name": [f"Supplier#{i:09d}" for i in range(1, ns + 1)],
+                             "s_nationkey": pl.Series([r.choice(few) for _ in range(ns)], dtype=pl.Int32),
+                             "s_acctbal": [round(r.uniform(-999, 9999), 2) for _ in range(ns)]})
+    customer = pl.DataFrame({"c_custkey": pl.Series(range(1, nc + 1), dtype=pl.Int64),
+                             "c_name": [f"Customer#{i:09d}" for i in range(1, nc + 1)],
+                             "c_address": [f"addr {r.randint(0, 999)}" for _ in range(nc)],
+                             "c_nationkey": pl.Series([r.choice(few) for _ in range(nc)], dtype=pl.Int32),
+                             "c_phone": [f"{r.randint(10, 34)}-{r.randint(100, 999)}" for _ in range(nc)],
+                             "c_acctbal": [round(r.uniform(-999, 9999), 2) for _ in range(nc)],
+                             "c_mktsegment": [r.choice(["BUILDING", "AUTOMOBILE", "MACHINERY"]) for _ in range(nc)],
+                             "c_comment": [" ".join(r.sample(words, 3)) for _ in range(nc)]})
+    types = ["ECONOMY ANODIZED STEEL", "PROMO BRUSHED TIN", "STANDARD POLISHED COPPER", "PROMO PLATED STEEL"]
+    containers = ["SM CASE", "SM BOX", "MED BAG", "MED PKG", "LG CASE", "LG BOX", "JUMBO JAR"]
+    part = pl.DataFrame({"p_partkey": pl.Series(range(1, np_ + 1), dtype=pl.Int64),
+                         "p_name": [" ".join(r.sample(words, 3)) for _ in range(np_)],
+                         "p_brand": [f"Brand#{r.choice([12, 23, 34, 45])}" for _ in range(np_)],
+                         "p_type": [r.choice(types) for _ in range(np_)],
+                         "p_size": pl.Series([r.randint(1, 20) for _ in range(np_)], dtype=pl.Int32),
+                         "p_container": [r.choice(containers) for _ in range(np_)]})
+    pairs = sorted({(r.randint(1, np_), r.randint(1, ns)) for _ in range(240)})
+    partsupp = pl.DataFrame({"ps_partkey": pl.Series([p for p, _ in pairs], dtype=pl.Int64),
+                             "ps_suppkey": pl.Series([q for _, q in pairs], dtype=pl.Int64),
+                             "ps_supplycost": [round(r.uniform(1, 1000), 2) for _ in pairs]})
+    orders = pl.DataFrame({"o_orderkey": pl.Series(range(1, no + 1), dtype=pl.Int64),
+                           "o_custkey": pl.Series([r.randint(1, nc - 10) for _ in range(no)], dtype=pl.Int64),
+                           "o_orderdate": pl.Series([day() for _ in range(no)], dtype=pl.Date),
+                           "o_orderpriority": [r.choice(["1-URGENT", "2-HIGH", "3-MEDIUM", "5-LOW"]) for _ in range(no)],
+                           "o_shippriority": pl.Series([0] * no, dtype=pl.Int32),
+                           "o_comment": [" ".join(r.sample(words, 3)) for _ in range(no)]})
+    lines = []
+    for _ in range(nl):
+        p, q = r.choice(pairs)
+        ship = day()
+        commit = ship + datetime.timedelta(days=r.randint(-30, 60))
+        lines.append((r.randint(1, no), p, q, float(r.randint(1, 50)), round(r.uniform(900, 100000), 2),
+                      r.randint(0, 10) / 100, r.randint(0, 8) / 100, r.choice("ANR"), r.choice("FO"), ship, commit,
+                      commit + datetime.timedelta(days=r.randint(-20, 40)), r.choice(["MAIL", "SHIP", "AIR", "AIR REG", "RAIL"]),
+                      r.choice(["DELIVER IN PERSON", "NONE", "TAKE BACK RETURN"])))
+    # Rows chosen so that q8's and q19's filters keep some: the first suppliers in
+    # BRAZIL, and lines of three parts each of q19's OR's branches asks for.
+    supplier = supplier.with_columns(
+        pl.when(pl.col("s_suppkey") <= 4).then(2).otherwise(pl.col("s_nationkey")).cast(pl.Int32).alias("s_nationkey"))
+    branches = [("Brand#12", "SM CASE", 3, 5.0), ("Brand#23", "MED BAG", 7, 15.0), ("Brand#34", "LG BOX", 12, 25.0)]
+    for i, (brand, container, size, qty) in enumerate(branches):
+        part = part.with_columns(
+            pl.when(pl.col("p_partkey") == i + 1).then(pl.lit(brand)).otherwise(pl.col("p_brand")).alias("p_brand"),
+            pl.when(pl.col("p_partkey") == i + 1).then(pl.lit(container)).otherwise(pl.col("p_container")).alias("p_container"),
+            pl.when(pl.col("p_partkey") == i + 1).then(size).otherwise(pl.col("p_size")).cast(pl.Int32).alias("p_size"))
+        for j in range(4):
+            k = 10 * i + j
+            row = list(lines[k])
+            row[1], row[3], row[12], row[13] = i + 1, qty, "AIR", "DELIVER IN PERSON"
+            lines[k] = tuple(row)
+    cols = ["l_orderkey", "l_partkey", "l_suppkey", "l_quantity", "l_extendedprice", "l_discount", "l_tax",
+            "l_returnflag", "l_linestatus", "l_shipdate", "l_commitdate", "l_receiptdate", "l_shipmode", "l_shipinstruct"]
+    lineitem = pl.DataFrame({c: [row[i] for row in lines] for i, c in enumerate(cols)}).with_columns(
+        pl.col("l_orderkey", "l_partkey", "l_suppkey").cast(pl.Int64),
+        pl.col("l_shipdate", "l_commitdate", "l_receiptdate").cast(pl.Date))
+    return {"region": region, "nation": nation, "supplier": supplier, "customer": customer, "part": part,
+            "partsupp": partsupp, "orders": orders, "lineitem": lineitem}
+
+
+def tables_h2o_join() -> dict[str, pl.DataFrame]:
+    """h2o's join tables, small: x, and small, medium and big to join it with."""
+    r = random.Random(5772)
+
+    def frame(n: int, k: int, cols: list[str], v: str) -> pl.DataFrame:
+        ids = {c: [r.randint(1, k) for _ in range(n)] for c in ("id1", "id2", "id3")}
+        data = {}
+        for c in cols:
+            if c in ids:
+                data[c] = pl.Series(ids[c], dtype=pl.Int32)
+            else:  # id4..id6: an integer key's label
+                data[c] = [f"id{x}" for x in ids["id" + str(int(c[2]) - 3)]]
+        data[v] = [round(r.uniform(0, 100), 6) for _ in range(n)]
+        return pl.DataFrame(data)
+
+    return {"x": frame(200, 30, ["id1", "id2", "id3", "id4", "id5", "id6"], "v1"),
+            "small": frame(12, 12, ["id1", "id4"], "v2"),
+            "medium": frame(40, 30, ["id1", "id2", "id4", "id5"], "v2"),
+            "big": frame(200, 30, ["id1", "id2", "id3", "id4", "id5", "id6"], "v2")}
+
+
 def bench(path: str) -> str:
     return (ROOT / "bench" / "engines" / "sql" / path).read_text()
 
@@ -232,15 +346,73 @@ def cases() -> list[Case]:
     for gb in ["gb1", "gb2", "gb3", "gb4", "gb5", "gb6", "gb7", "gb10"]:
         q(f"h2o_{gb}", bench(f"h2o/{gb}.sql"), inputs=g1, order="set", float="rel:1e-9")
 
+    # Step 577: joins, subqueries in FROM, WITH, LIKE, EXTRACT, SUBSTRING.
+    tu = {"t": table_t(), "u": table_u()}
+    q("join_on", "SELECT t.id, u.w FROM t JOIN u ON t.id = u.id ORDER BY t.id, u.w", inputs=tu)
+    q("join_left", "SELECT t.id, u.w, u.s FROM t LEFT JOIN u ON t.id = u.id ORDER BY t.id, u.w NULLS FIRST", inputs=tu,
+      order="set")
+    q("join_right", "SELECT t.id AS tid, u.id AS uid, u.w FROM t RIGHT OUTER JOIN u ON t.id = u.id "
+      "ORDER BY uid NULLS FIRST, u.w, tid", inputs=tu)
+    q("join_full", "SELECT t.id AS tid, u.id AS uid FROM t FULL JOIN u ON t.id = u.id", inputs=tu, order="set")
+    q("join_cross", "SELECT t.id, u.w FROM t CROSS JOIN u WHERE t.id < 3 AND u.w > 7", inputs=tu, order="set")
+    q("join_using", "SELECT id, t.s AS ts, u.s AS us FROM t JOIN u USING (id) ORDER BY id, us", inputs=tu)
+    q("join_using_two", "SELECT s, id, w FROM t JOIN u USING (id, s) ORDER BY id, w", inputs=tu)
+    q("join_using_star", "SELECT * FROM t JOIN u USING (id, s) ORDER BY id, w", inputs=tu)
+    q("join_left_using_star", "SELECT * FROM u LEFT JOIN t USING (id, s)", inputs=tu, order="set")
+    q("join_full_using", "SELECT id, w, i16 FROM u FULL JOIN t USING (id)", inputs=tu, order="set")
+    q("comma_join", "SELECT t.id, u.w FROM t, u WHERE t.id = u.id AND u.w > 2 ORDER BY t.id, u.w", inputs=tu)
+    q("comma_join_keys_typed", "SELECT a.id, b.w FROM u AS b, t AS a WHERE b.id = a.id ORDER BY a.id, b.w", inputs=tu)
+    q("self_join", "SELECT a.id, b.id AS next FROM t a, t b WHERE a.id + 1 = b.id AND a.i32 > 0 ORDER BY a.id", inputs=tu)
+    q("join_on_extra", "SELECT t.id, u.w FROM t JOIN u ON t.id = u.id AND u.w > t.i32 ORDER BY t.id, u.w", inputs=tu)
+    q("left_join_right_filter", "SELECT t.id, count(u.w) AS n FROM t LEFT JOIN u ON t.id = u.id AND u.s NOT LIKE '%a%' "
+      "GROUP BY t.id ORDER BY t.id", inputs=tu)
+    q("join_group", "SELECT u.s, sum(t.f) AS total, count(*) AS n FROM t JOIN u ON t.id = u.id GROUP BY u.s ORDER BY u.s",
+      inputs=tu, float="rel:1e-12")
+    q("derived", "SELECT k, n FROM (SELECT s AS k, count(*) AS n FROM t GROUP BY s) AS g WHERE n > 1 ORDER BY k")
+    q("derived_columns", "SELECT a + b AS c FROM (SELECT id, i32 FROM t) AS x(a, b) ORDER BY c NULLS FIRST")
+    q("derived_join", "SELECT g.k, u.w FROM (SELECT id AS k FROM t WHERE b) g JOIN u ON g.k = u.id ORDER BY g.k, u.w",
+      inputs=tu)
+    q("with_one", "WITH big AS (SELECT id, f FROM t WHERE f > 0) SELECT id FROM big ORDER BY id")
+    q("with_two", "WITH a AS (SELECT id, i32 FROM t), b AS (SELECT id FROM a WHERE i32 > 0) "
+      "SELECT count(*) AS n FROM b")
+    q("with_twice", "WITH a AS (SELECT id, s FROM t WHERE id < 10) SELECT x.id, y.id AS yid FROM a x JOIN a y ON x.s = y.s "
+      "ORDER BY x.id, yid")
+    q("with_columns", "WITH a (k, v) AS (SELECT s, i32 FROM t) SELECT k, max(v) AS m FROM a GROUP BY k ORDER BY k")
+    q("like", "SELECT id, s LIKE 'a%' AS a, s LIKE '%t' AS b, s LIKE '%a%' AS c, s LIKE 'c_t' AS d, s LIKE 'cat' AS e, "
+      "s NOT LIKE 'B%' AS g, s ILIKE 'b%' AS h, s LIKE '%''%' AS k FROM t ORDER BY id")
+    q("names_like", "SELECT id, s LIKE 'a%', s NOT LIKE '%b', s ILIKE 'A%', s NOT ILIKE 'z%' FROM t ORDER BY id")
+    q("extract", "SELECT id, extract(year FROM d) AS y, extract(month FROM d) AS m, extract(day FROM d) AS dd, "
+      "extract(quarter FROM d) AS q, extract(dow FROM d) AS w, extract(doy FROM d) AS y2, date_part('isodow', d) AS iw, "
+      "year(d) AS y3 FROM t ORDER BY id")
+    q("names_extract", "SELECT id, extract(year FROM d), date_part('month', d), year(d) FROM t ORDER BY id")
+    q("substring", "SELECT id, substring(s FROM 2 FOR 2) AS a, substring(s, 1, 3) AS b, substr(s, 2) AS c, "
+      "substring(s FROM 3) AS e FROM t ORDER BY id")
+    q("names_substring", "SELECT id, substring(s FROM 2 FOR 2), substr(s, 2), nullif(s, 'cat') FROM t ORDER BY id")
+    q("names_casts_lower", "SELECT id, i32::double, CAST(d AS date), CAST(i32 AS int), i32::hugeint FROM t ORDER BY id")
+
+    def named(tables: dict[str, pl.DataFrame], sql: str) -> dict[str, pl.DataFrame]:
+        """The tables sql names: a recording holds only those."""
+        return {k: v for k, v in tables.items() if re.search(rf"\b{k}\b", sql)}
+
+    pdsh = tables_pdsh()
+    for qn in ["q3", "q5", "q7", "q8", "q9", "q10", "q12", "q13", "q14", "q19"]:
+        sql = bench(f"pdsh/{qn}.sql")
+        q(f"pdsh_{qn}", sql, inputs=named(pdsh, sql), float="rel:1e-9")
+    h2oj = tables_h2o_join()
+    for jn in ["j1", "j2", "j3", "j4", "j5"]:
+        sql = bench(f"h2o/{jn}.sql")
+        q(f"h2o_{jn}", sql, inputs=named(h2oj, sql), order="set", float="rel:1e-9")
+
     # Outside what this step answers: DuckDB answers each, ursus refuses it by name.
-    refused("refuse_join", "SELECT a.id FROM t a JOIN t b ON a.id = b.id", "JOIN")
-    refused("refuse_comma_join", "SELECT * FROM t, t AS u", "a join")
-    refused("refuse_like", "SELECT id FROM t WHERE s LIKE 'a%'", "LIKE")
     refused("refuse_window", "SELECT id, row_number() OVER (ORDER BY id) FROM t", "OVER")
     refused("refuse_union", "SELECT id FROM t UNION SELECT id FROM t", "UNION")
-    refused("refuse_with", "WITH x AS (SELECT id FROM t) SELECT * FROM x", "WITH")
     refused("refuse_table_function", "SELECT * FROM range(3)", "the table function range")
-    refused("refuse_extract", "SELECT extract(year FROM d) FROM t", "EXTRACT")
+    refused("refuse_natural_join", "SELECT * FROM t NATURAL JOIN t AS v", "NATURAL JOIN")
+    refused("refuse_left_join_left_term", "SELECT t.id FROM t LEFT JOIN t AS v ON t.id = v.id AND t.i32 > 0", "LEFT JOIN's ON")
+    refused("refuse_full_join_inequality", "SELECT t.id FROM t FULL JOIN t AS v ON t.id < v.id", "FULL JOIN's ON")
+    refused("refuse_recursive", "WITH RECURSIVE r AS (SELECT 1 AS n) SELECT * FROM r", "WITH RECURSIVE")
+    refused("refuse_like_escape", "SELECT id FROM t WHERE s LIKE 'a!%' ESCAPE '!'", "ESCAPE")
+    refused("refuse_join_duplicate_names", "SELECT * FROM t JOIN t AS v ON t.id = v.id", "two result columns")
     refused("refuse_in_subquery", "SELECT id FROM t WHERE id IN (SELECT id FROM t)", "IN (subquery)")
     refused("refuse_exists", "SELECT id FROM t WHERE EXISTS (SELECT 1)", "EXISTS")
     refused("refuse_string_agg", "SELECT string_agg(s, ',') FROM t", "string_agg")

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -268,6 +269,14 @@ func (b *sqlBinder) expr(e sql.Expr, sc *sqlScope) (Expr, error) {
 		return x, nil
 	case *sql.Case:
 		return b.caseExpr(n, sc)
+	case *sql.Like:
+		return b.like(n, sc)
+	case *sql.Extract:
+		x, err := b.expr(n.X, sc)
+		if err != nil {
+			return Expr{}, err
+		}
+		return b.datePart(n.P, n.Field, x)
 	case *sql.Cast:
 		dt, err := sqlType(n.Type)
 		if err != nil {
@@ -885,6 +894,45 @@ func (b *sqlBinder) function(f *sql.Func, sc *sqlScope) (Expr, error) {
 	case "length", "len", "char_length", "character_length":
 		x, err := one()
 		return x.Str().LenChars().Cast(dtype.Int64), err
+	case "substring", "substr":
+		// DuckDB counts characters from 1; a start before 1 is refused, its
+		// arithmetic not ursus's Slice's.
+		if err := args(2, 3); err != nil {
+			return Expr{}, err
+		}
+		start, ok := constInt(f.Args[1])
+		if !ok || start < 1 {
+			return Expr{}, sql.Errorf(f.Args[1].At(), uerr.KindUnsupported, "%s's start other than an integer from 1 is not supported", f.Name)
+		}
+		n := math.MaxInt32
+		if len(f.Args) == 3 {
+			k, ok := constInt(f.Args[2])
+			if !ok || k < 0 {
+				return Expr{}, sql.Errorf(f.Args[2].At(), uerr.KindUnsupported, "%s's length other than a non-negative integer is not supported", f.Name)
+			}
+			n = k
+		}
+		x, err := b.expr(f.Args[0], sc)
+		return x.Str().Slice(start-1, n), err
+	case "date_part", "datepart":
+		if err := args(2); err != nil {
+			return Expr{}, err
+		}
+		field, ok := f.Args[0].(*sql.StringLit)
+		if !ok {
+			return Expr{}, sql.Errorf(f.Args[0].At(), uerr.KindUnsupported, "date_part's field other than a string is not supported")
+		}
+		x, err := b.expr(f.Args[1], sc)
+		if err != nil {
+			return Expr{}, err
+		}
+		return b.datePart(f.P, strings.ToLower(field.Value), x)
+	case "year", "month", "day", "quarter", "hour", "minute", "second", "dayofyear", "isodow", "dayofweek":
+		x, err := one()
+		if err != nil {
+			return Expr{}, err
+		}
+		return b.datePart(f.P, f.Name, x)
 	case "concat":
 		xs, err := b.list(f.Args, sc)
 		if err != nil {
@@ -896,6 +944,104 @@ func (b *sqlBinder) function(f *sql.Func, sc *sqlScope) (Expr, error) {
 		return ConcatStrIgnoreNulls("", xs...), nil
 	}
 	return Expr{}, sql.Errorf(f.P, uerr.KindUnsupported, "the function %s is not supported", f.Name)
+}
+
+// datePart is EXTRACT(field FROM x): a BIGINT, as DuckDB's.
+func (b *sqlBinder) datePart(p sql.Pos, field string, x Expr) (Expr, error) {
+	dt := x.Dt()
+	var e Expr
+	switch field {
+	case "year", "years", "y", "yr", "yrs":
+		e = dt.Year()
+	case "month", "months", "mon", "mons":
+		e = dt.Month()
+	case "day", "days", "d", "dayofmonth":
+		e = dt.Day()
+	case "quarter", "quarters":
+		e = dt.Quarter()
+	case "hour", "hours", "h", "hr", "hrs":
+		e = dt.Hour()
+	case "minute", "minutes", "m", "min", "mins":
+		e = dt.Minute()
+	case "second", "seconds", "s", "sec", "secs":
+		e = dt.Second()
+	case "doy", "dayofyear":
+		e = dt.OrdinalDay()
+	case "isodow":
+		e = dt.Weekday()
+	case "dow", "dayofweek":
+		// DuckDB's day of the week counts from Sunday, 0; ISO's from Monday, 1.
+		e = dt.Weekday().Mod(7)
+	default:
+		return Expr{}, sql.Errorf(p, uerr.KindUnsupported, "the date part %q is not supported", field)
+	}
+	return e.Cast(dtype.Int64), nil
+}
+
+// like is x LIKE pattern: equality, a prefix, a suffix or a substring where the
+// pattern is one, else an anchored regular expression in which % is any run and _
+// any one character, a newline among them.
+func (b *sqlBinder) like(n *sql.Like, sc *sqlScope) (Expr, error) {
+	var pat string
+	switch p := n.Pattern.(type) {
+	case *sql.StringLit:
+		pat = p.Value
+	case *sql.Param:
+		v, err := b.arg(p)
+		if err != nil {
+			return Expr{}, err
+		}
+		s, ok := v.(string)
+		if !ok {
+			return Expr{}, sql.Errorf(p.P, uerr.KindValue, "LIKE's pattern, $%d, is a %T, not a string", p.Index+1, v)
+		}
+		pat = s
+	default:
+		return Expr{}, sql.Errorf(n.Pattern.At(), uerr.KindUnsupported, "LIKE's pattern other than a string literal or a parameter is not supported")
+	}
+	x, err := b.expr(n.X, sc)
+	if err != nil {
+		return Expr{}, err
+	}
+	var e Expr
+	inner := strings.Trim(pat, "%")
+	plain := !strings.ContainsAny(inner, "%_")
+	switch {
+	case n.ILike:
+		e = x.Str().Contains("(?is)"+likeRegexp(pat), false)
+	case !strings.ContainsAny(pat, "%_"):
+		e = x.Eq(Lit(pat))
+	case plain && strings.HasSuffix(pat, "%") && !strings.HasPrefix(pat, "%"):
+		e = x.Str().StartsWith(inner)
+	case plain && strings.HasPrefix(pat, "%") && !strings.HasSuffix(pat, "%"):
+		e = x.Str().EndsWith(inner)
+	case plain && strings.HasPrefix(pat, "%") && strings.HasSuffix(pat, "%"):
+		e = x.Str().Contains(inner, true)
+	default:
+		e = x.Str().Contains("(?s)"+likeRegexp(pat), false)
+	}
+	if n.Not {
+		e = e.Not()
+	}
+	return e, nil
+}
+
+// likeRegexp is a LIKE pattern as an anchored regular expression.
+func likeRegexp(pat string) string {
+	var sb strings.Builder
+	sb.WriteString("^")
+	for _, r := range pat {
+		switch r {
+		case '%':
+			sb.WriteString(".*")
+		case '_':
+			sb.WriteString(".")
+		default:
+			sb.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	sb.WriteString("$")
+	return sb.String()
 }
 
 // list binds a function's arguments, its literals typed by its first other.
