@@ -153,6 +153,9 @@ def tables_pdsh() -> dict[str, pl.DataFrame]:
                "INDONESIA", "IRAN", "IRAQ", "JAPAN", "JORDAN", "KENYA", "MOROCCO", "MOZAMBIQUE", "PERU", "CHINA",
                "ROMANIA", "SAUDI ARABIA", "VIETNAM", "RUSSIA", "UNITED KINGDOM", "UNITED STATES"]
     nreg = [0, 1, 1, 1, 4, 0, 3, 3, 2, 2, 4, 4, 2, 4, 0, 0, 0, 1, 2, 3, 4, 2, 3, 3, 1]
+    # Suppliers and customers in five nations, so that q5's, q7's and q8's
+    # nation filters keep rows: BRAZIL, FRANCE, GERMANY, INDIA, JAPAN.
+    few = [2, 6, 7, 8, 12]
     words = ["almond", "green", "blue", "forest", "special", "requests", "pending", "ivory", "khaki"]
     region = pl.DataFrame({"r_regionkey": pl.Series(range(5), dtype=pl.Int32), "r_name": regions})
     nation = pl.DataFrame({"n_nationkey": pl.Series(range(25), dtype=pl.Int32), "n_name": nations,
@@ -160,12 +163,12 @@ def tables_pdsh() -> dict[str, pl.DataFrame]:
     ns, nc, np_, no, nl = 20, 50, 60, 200, 800
     supplier = pl.DataFrame({"s_suppkey": pl.Series(range(1, ns + 1), dtype=pl.Int64),
                              "s_name": [f"Supplier#{i:09d}" for i in range(1, ns + 1)],
-                             "s_nationkey": pl.Series([r.randint(0, 24) for _ in range(ns)], dtype=pl.Int32),
+                             "s_nationkey": pl.Series([r.choice(few) for _ in range(ns)], dtype=pl.Int32),
                              "s_acctbal": [round(r.uniform(-999, 9999), 2) for _ in range(ns)]})
     customer = pl.DataFrame({"c_custkey": pl.Series(range(1, nc + 1), dtype=pl.Int64),
                              "c_name": [f"Customer#{i:09d}" for i in range(1, nc + 1)],
                              "c_address": [f"addr {r.randint(0, 999)}" for _ in range(nc)],
-                             "c_nationkey": pl.Series([r.randint(0, 24) for _ in range(nc)], dtype=pl.Int32),
+                             "c_nationkey": pl.Series([r.choice(few) for _ in range(nc)], dtype=pl.Int32),
                              "c_phone": [f"{r.randint(10, 34)}-{r.randint(100, 999)}" for _ in range(nc)],
                              "c_acctbal": [round(r.uniform(-999, 9999), 2) for _ in range(nc)],
                              "c_mktsegment": [r.choice(["BUILDING", "AUTOMOBILE", "MACHINERY"]) for _ in range(nc)],
