@@ -4340,6 +4340,15 @@ Step numbers below point at those records.</p>
   correlation by other than equalities in a scalar subquery and a scalar subquery
   that may give other than one row are refused by name. All 22 PDS-H queries now
   answer as DuckDB 1.5.5 does over the corpus's small tables.</li>
+<li><strong>SQL windows, QUALIFY and set operations</strong> (579): <code>row_number</code>, <code>rank</code> and
+  <code>dense_rank</code> over <code>PARTITION BY … ORDER BY …</code> (nulls each other's peers, as
+  DuckDB ranks them), the aggregates over <code>PARTITION BY</code>, <code>QUALIFY</code> (naming the
+  select list's aliases too), <code>UNION [ALL]</code>, <code>INTERSECT</code> and <code>EXCEPT</code> (distinct,
+  nulls equal, INTERSECT binding tighter), and <code>corr</code>. A frame, a running aggregate
+  (ORDER BY in an aggregate's OVER), a named window, <code>lag</code> and the other window
+  functions, <code>INTERSECT ALL</code>, <code>EXCEPT ALL</code> and <code>UNION BY NAME</code> are refused by name.
+  h2o's gb8 and gb9 join the recorded corpus: all 37 bench queries now answer as
+  DuckDB does.</li>
 </ul>
 <hr />
 <h2 id="v091-2026-12-15">v0.9.1 — 2026-12-15<a class="headerlink" href="#v091-2026-12-15" title="Permanent link">&para;</a></h2>
