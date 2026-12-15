@@ -271,6 +271,15 @@ func (b *sqlBinder) expr(e sql.Expr, sc *sqlScope) (Expr, error) {
 		return b.caseExpr(n, sc)
 	case *sql.Like:
 		return b.like(n, sc)
+	case *sql.ScalarSub:
+		if f, ok := b.subField[n]; ok {
+			return Col(f), nil
+		}
+		return Expr{}, sql.Errorf(n.P, uerr.KindUnsupported, "a subquery here is not supported")
+	case *sql.Exists:
+		return Expr{}, sql.Errorf(n.P, uerr.KindUnsupported, "EXISTS is supported only as a term of WHERE's or HAVING's AND, or NOT of one")
+	case *sql.InSubquery:
+		return Expr{}, sql.Errorf(n.P, uerr.KindUnsupported, "IN (subquery) is supported only as a term of WHERE's or HAVING's AND, or NOT of one")
 	case *sql.Extract:
 		x, err := b.expr(n.X, sc)
 		if err != nil {

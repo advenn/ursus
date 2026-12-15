@@ -215,6 +215,62 @@ def tables_pdsh() -> dict[str, pl.DataFrame]:
             row = list(lines[k])
             row[1], row[3], row[12], row[13] = i + 1, qty, "AIR", "DELIVER IN PERSON"
             lines[k] = tuple(row)
+    # Step 578's columns, from a generator of their own so that the others keep
+    # their values, and rows its subqueries' filters keep.
+    r2 = random.Random(5781)
+    supplier = supplier.with_columns(
+        pl.Series("s_address", [f"saddr {r2.randint(0, 999)}" for _ in range(ns)]),
+        pl.Series("s_phone", [f"{r2.randint(10, 34)}-{r2.randint(100, 999)}" for _ in range(ns)]),
+        pl.Series("s_comment", [" ".join(r2.sample(words, 3)) for _ in range(ns)]))
+    part = part.with_columns(pl.Series("p_mfgr", [f"Manufacturer#{r2.randint(1, 5)}" for _ in range(np_)]))
+    partsupp = partsupp.with_columns(pl.Series("ps_availqty", [r2.randint(1, 9999) for _ in range(len(pairs))],
+                                               dtype=pl.Int32))
+    orders = orders.with_columns(
+        pl.Series("o_totalprice", [round(r2.uniform(1000, 400000), 2) for _ in range(no)]),
+        pl.Series("o_orderstatus", [r2.choice("FOP") for _ in range(no)]))
+    # Suppliers 5–8 in EUROPE (q2, q11), 9–10 in CANADA (q20), 11–12 in SAUDI
+    # ARABIA (q21); 13 and 14 have complaints (q16).
+    home = {5: 6, 6: 6, 7: 7, 8: 7, 9: 3, 10: 3, 11: 20, 12: 20}
+    supplier = supplier.with_columns(
+        pl.col("s_suppkey").replace_strict(home, default=pl.col("s_nationkey")).cast(pl.Int32).alias("s_nationkey"),
+        pl.when(pl.col("s_suppkey").is_in([13, 14])).then(pl.lit("Customer slow Complaints"))
+        .otherwise(pl.col("s_comment")).alias("s_comment"))
+    # Part 4 is q2's brass part of size 15, part 5 q17's, part 6 q20's forest part.
+    part = part.with_columns(
+        pl.when(pl.col("p_partkey") == 4).then(15).otherwise(pl.col("p_size")).cast(pl.Int32).alias("p_size"),
+        pl.when(pl.col("p_partkey") == 4).then(pl.lit("ECONOMY BURNISHED BRASS")).otherwise(pl.col("p_type")).alias("p_type"),
+        pl.when(pl.col("p_partkey") == 5).then(pl.lit("Brand#23")).otherwise(pl.col("p_brand")).alias("p_brand"),
+        pl.when(pl.col("p_partkey") == 5).then(pl.lit("MED BOX")).otherwise(pl.col("p_container")).alias("p_container"),
+        pl.when(pl.col("p_partkey") == 6).then(pl.lit("forest green khaki")).otherwise(pl.col("p_name")).alias("p_name"))
+    # q2's cheapest supplier of part 4 is a tie of two; q20's part 6 has two
+    # Canadian suppliers, one of whom shipped it in 1994.
+    planted = pl.DataFrame({"ps_partkey": [4, 4, 4, 6, 6], "ps_suppkey": [5, 7, 8, 9, 10],
+                            "ps_supplycost": [100.5, 80.25, 80.25, 10.0, 12.0], "ps_availqty": [50, 60, 70, 100, 100]},
+                           schema=partsupp.schema)
+    partsupp = pl.concat([partsupp.filter(~pl.col("ps_partkey").is_in([4, 6])), planted]).sort("ps_partkey", "ps_suppkey")
+    # Orders 196–200 hold only planted lines: q21's 196 (supplier 11 alone late)
+    # and 197 (12 late, and 4 too).
+    orders = orders.with_columns(
+        pl.when(pl.col("o_orderkey").is_in([196, 197])).then(pl.lit("F")).otherwise(pl.col("o_orderstatus"))
+        .alias("o_orderstatus"))
+    lines = [(((row[0] - 1) % 195) + 1,) + row[1:] if row[0] > 195 else row for row in lines]
+    def plant(k: int, **kw):
+        names = {"order": 0, "part": 1, "supp": 2, "qty": 3, "ship": 9, "commit": 10, "receipt": 11}
+        row = list(lines[k])
+        for key, v in kw.items():
+            row[names[key]] = v
+        lines[k] = tuple(row)
+    for j, qty in enumerate([1.0, 2.0, 3.0, 30.0, 40.0, 50.0, 4.0, 45.0]):
+        plant(40 + j, part=5, qty=qty)  # q17: below a fifth of part 5's mean, four
+    for j in range(4):
+        plant(60 + j, part=6, supp=9, qty=10.0, ship=datetime.date(1994, 6, 1))  # q20
+    for j in range(15):
+        plant(100 + j, order=1, qty=30.0)  # q18: order 1's quantity past 300
+    jan = lambda d: datetime.date(1995, 1, d)
+    plant(120, order=196, supp=11, commit=jan(10), receipt=jan(20))
+    plant(121, order=196, supp=3, commit=jan(10), receipt=jan(5))
+    plant(122, order=197, supp=12, commit=jan(10), receipt=jan(20))
+    plant(123, order=197, supp=4, commit=jan(10), receipt=jan(20))
     cols = ["l_orderkey", "l_partkey", "l_suppkey", "l_quantity", "l_extendedprice", "l_discount", "l_tax",
             "l_returnflag", "l_linestatus", "l_shipdate", "l_commitdate", "l_receiptdate", "l_shipmode", "l_shipinstruct"]
     lineitem = pl.DataFrame({c: [row[i] for row in lines] for i, c in enumerate(cols)}).with_columns(
@@ -395,7 +451,8 @@ def cases() -> list[Case]:
         return {k: v for k, v in tables.items() if re.search(rf"\b{k}\b", sql)}
 
     pdsh = tables_pdsh()
-    for qn in ["q3", "q5", "q7", "q8", "q9", "q10", "q12", "q13", "q14", "q19"]:
+    for qn in ["q2", "q3", "q4", "q5", "q7", "q8", "q9", "q10", "q11", "q12", "q13", "q14", "q15", "q16", "q17",
+               "q18", "q19", "q20", "q21", "q22"]:
         sql = bench(f"pdsh/{qn}.sql")
         q(f"pdsh_{qn}", sql, inputs=named(pdsh, sql), float="rel:1e-9")
     h2oj = tables_h2o_join()
@@ -403,7 +460,57 @@ def cases() -> list[Case]:
         sql = bench(f"h2o/{jn}.sql")
         q(f"h2o_{jn}", sql, inputs=named(h2oj, sql), order="set", float="rel:1e-9")
 
+    # Step 578: subqueries.
+    q("scalar_where", "SELECT id FROM t WHERE i32 > (SELECT avg(i32) FROM t) ORDER BY id")
+    q("scalar_select", "SELECT id, i32 - (SELECT min(i32) FROM t) AS d FROM t ORDER BY id")
+    q("scalar_having", "SELECT s, count(*) AS n FROM t GROUP BY s HAVING count(*) > (SELECT count(*) FROM t) / 10 "
+      "ORDER BY s")
+    q("scalar_in_aggregate", "SELECT sum(i32 * (SELECT max(w) FROM u)) AS x, (SELECT count(*) FROM u) AS n FROM t",
+      inputs=tu)
+    q("scalar_grouped_select", "SELECT s, count(*) * 100.0 / (SELECT count(*) FROM t) AS pct FROM t GROUP BY s ORDER BY s")
+    q("scalar_empty", "SELECT id FROM t WHERE i32 > (SELECT max(w) FROM u WHERE w > 100) ORDER BY id", inputs=tu)
+    q("names_scalar", "SELECT id, (SELECT max(w) FROM u) FROM t ORDER BY id", inputs=tu)
+    q("correlated_avg", "SELECT id, w FROM u WHERE w > (SELECT avg(w) FROM u AS v WHERE v.s = u.s) ORDER BY id, w",
+      inputs=tu)
+    q("correlated_count", "SELECT id FROM t WHERE (SELECT count(*) FROM u WHERE u.id = t.id) = 0 ORDER BY id", inputs=tu)
+    q("correlated_two_keys", "SELECT id, i32 FROM t WHERE i32 < (SELECT max(w) FROM u WHERE u.id = t.id AND u.s = t.s) "
+      "ORDER BY id", inputs=tu)
+    q("exists", "SELECT id FROM t WHERE EXISTS (SELECT * FROM u WHERE u.id = t.id) ORDER BY id", inputs=tu)
+    q("not_exists", "SELECT id FROM t WHERE NOT EXISTS (SELECT * FROM u WHERE u.id = t.id) ORDER BY id", inputs=tu)
+    q("exists_other", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.id AND u.w > t.i32) ORDER BY id",
+      inputs=tu)
+    q("not_exists_other", "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.id = t.id AND u.w > t.i32 "
+      "AND u.w < t.i32 + u.w + 5) ORDER BY id", inputs=tu)
+    q("exists_no_key", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.w > t.i32 + 20) ORDER BY id", inputs=tu)
+    q("exists_uncorrelated", "SELECT count(*) AS n FROM t WHERE EXISTS (SELECT * FROM u WHERE w > 8)", inputs=tu)
+    q("not_exists_uncorrelated", "SELECT count(*) AS n FROM t WHERE NOT EXISTS (SELECT * FROM u WHERE w > 100)",
+      inputs=tu)
+    q("in_subquery", "SELECT id FROM t WHERE id IN (SELECT id FROM u) ORDER BY id", inputs=tu)
+    q("not_in_null", "SELECT id FROM t WHERE id NOT IN (SELECT id FROM u)", inputs=tu, order="set")
+    q("not_in", "SELECT id FROM t WHERE id NOT IN (SELECT id FROM u WHERE id IS NOT NULL) ORDER BY id", inputs=tu)
+    q("not_in_empty", "SELECT i32 FROM t WHERE i32 NOT IN (SELECT id FROM u WHERE w > 100)", inputs=tu, order="set")
+    q("not_in_null_probe", "SELECT id, i32 FROM t WHERE i32 NOT IN (SELECT w FROM u) ORDER BY id", inputs=tu)
+    q("not_of_in", "SELECT id FROM t WHERE NOT (id IN (SELECT id FROM u WHERE id IS NOT NULL)) ORDER BY id", inputs=tu)
+    q("in_grouped", "SELECT id FROM t WHERE s IN (SELECT s FROM t GROUP BY s HAVING count(*) > 4) ORDER BY id")
+    q("in_nested", "SELECT id FROM t WHERE id IN (SELECT id FROM u WHERE w > (SELECT avg(w) FROM u)) ORDER BY id",
+      inputs=tu)
+    q("in_having", "SELECT s, count(*) AS n FROM t GROUP BY s HAVING s IN (SELECT s FROM u) ORDER BY s", inputs=tu)
+    q("subquery_in_derived", "SELECT k, count(*) AS n FROM (SELECT s AS k FROM t WHERE EXISTS "
+      "(SELECT * FROM u WHERE u.id = t.id)) AS x GROUP BY k ORDER BY k", inputs=tu)
+
     # Outside what this step answers: DuckDB answers each, ursus refuses it by name.
+    refused("refuse_correlated_in", "SELECT id FROM t WHERE id IN (SELECT id FROM t AS v WHERE v.i32 = t.i32)",
+            "a correlated IN")
+    refused("refuse_exists_under_or", "SELECT id FROM t WHERE i32 > 0 OR EXISTS (SELECT * FROM t AS v)",
+            "EXISTS is supported only")
+    refused("refuse_correlated_select", "SELECT id, (SELECT count(*) FROM t AS v WHERE v.i32 = t.i32) AS n FROM t",
+            "a correlated subquery outside WHERE")
+    refused("refuse_scalar_rows", "SELECT id FROM t WHERE i32 = (SELECT i32 FROM t AS v WHERE v.id = 1)",
+            "a scalar subquery other than")
+    refused("refuse_correlated_inequality", "SELECT id FROM t WHERE i32 > (SELECT max(i32) FROM t AS v "
+            "WHERE v.id < t.id)", "correlation other than equalities")
+    refused("refuse_correlated_having", "SELECT id FROM t WHERE i32 >= (SELECT max(i32) FROM t AS v "
+            "WHERE v.s = t.s GROUP BY v.s HAVING count(*) > 1)", "a correlated subquery with GROUP BY or HAVING")
     refused("refuse_window", "SELECT id, row_number() OVER (ORDER BY id) FROM t", "OVER")
     refused("refuse_union", "SELECT id FROM t UNION SELECT id FROM t", "UNION")
     refused("refuse_table_function", "SELECT * FROM range(3)", "the table function range")
@@ -413,8 +520,6 @@ def cases() -> list[Case]:
     refused("refuse_recursive", "WITH RECURSIVE r AS (SELECT 1 AS n) SELECT * FROM r", "WITH RECURSIVE")
     refused("refuse_like_escape", "SELECT id FROM t WHERE s LIKE 'a!%' ESCAPE '!'", "ESCAPE")
     refused("refuse_join_duplicate_names", "SELECT * FROM t JOIN t AS v ON t.id = v.id", "two result columns")
-    refused("refuse_in_subquery", "SELECT id FROM t WHERE id IN (SELECT id FROM t)", "IN (subquery)")
-    refused("refuse_exists", "SELECT id FROM t WHERE EXISTS (SELECT 1)", "EXISTS")
     refused("refuse_string_agg", "SELECT string_agg(s, ',') FROM t", "string_agg")
     refused("refuse_duplicate_names", "SELECT id, id FROM t", "two result columns")
     refused("refuse_distinct_on", "SELECT DISTINCT ON (s) s FROM t", "DISTINCT ON")

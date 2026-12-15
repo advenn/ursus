@@ -42,6 +42,20 @@ func (r *sqlRel) scope() (*sqlScope, error) {
 
 // from binds FROM and WHERE: the frame of FROM's items joined and filtered.
 func (b *sqlBinder) from(s *sql.Select) (*LazyFrame, *sqlScope, error) {
+	r, rest, err := b.fromRel(s)
+	if err != nil {
+		return nil, nil, err
+	}
+	sc, err := r.scope()
+	if err != nil {
+		return nil, nil, at(s, err)
+	}
+	return b.where(r.lf, sc, rest, "WHERE")
+}
+
+// fromRel is FROM's items joined, and the conjuncts of WHERE its joins' keys do not
+// use.
+func (b *sqlBinder) fromRel(s *sql.Select) (*sqlRel, []sql.Expr, error) {
 	if s.Where != nil {
 		if f := firstAggregate(s.Where); f != nil {
 			return nil, nil, sql.Errorf(f.P, uerr.KindValue, "an aggregate, %s, in WHERE", f.Name).
@@ -67,23 +81,7 @@ func (b *sqlBinder) from(s *sql.Select) (*LazyFrame, *sqlScope, error) {
 	if s.Where != nil {
 		conj = b.conjuncts(s.Where)
 	}
-	r, rest, err := b.commaJoin(rels, conj)
-	if err != nil {
-		return nil, nil, err
-	}
-	sc, err := r.scope()
-	if err != nil {
-		return nil, nil, at(s, err)
-	}
-	lf := r.lf
-	for _, c := range rest {
-		e, err := b.boolean(c, sc, "WHERE")
-		if err != nil {
-			return nil, nil, err
-		}
-		lf = lf.Filter(e)
-	}
-	return lf, sc, nil
+	return b.commaJoin(rels, conj)
 }
 
 // uniqueQualifiers refuses a FROM that names two of its tables alike.

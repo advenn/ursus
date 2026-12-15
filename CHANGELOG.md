@@ -54,6 +54,16 @@ On master after v0.9.1: v0.10's theme, SQL in DuckDB's dialect
   `USING` gives the merged column once, where DuckDB gives it. PDS-H's q3, q5,
   q7–q10, q12–q14 and q19 and h2o's j1–j5 are recorded answers of DuckDB 1.5.5 over
   small tables of the bench's types.
+- **SQL subqueries** (578): a scalar subquery that is one aggregate without GROUP BY,
+  anywhere, joined in as a one-row column; a scalar aggregate correlated by
+  equalities, in WHERE, grouped by its inner sides and LEFT joined back (a `count`
+  that finds no rows is 0); `EXISTS` and `NOT EXISTS`, correlated by equalities (a
+  semi or anti join) and by other predicates beside them (tested pair by pair); `IN`
+  and `NOT IN (subquery)` with SQL's whole null rule, as terms of WHERE's or HAVING's
+  AND. A subquery under OR, a correlated one outside WHERE, a correlated `IN`, a
+  correlation by other than equalities in a scalar subquery and a scalar subquery
+  that may give other than one row are refused by name. All 22 PDS-H queries now
+  answer as DuckDB 1.5.5 does over the corpus's small tables.
 
 ---
 

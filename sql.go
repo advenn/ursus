@@ -146,7 +146,8 @@ func runSQL(ctx context.Context, query string, args []any, lookup func(string) (
 	if err != nil {
 		return nil, sqlError(err)
 	}
-	b := &sqlBinder{ctx: ctx, lookup: lookup, names: names, args: args, used: make([]bool, len(args))}
+	b := &sqlBinder{ctx: ctx, lookup: lookup, names: names, args: args, used: make([]bool, len(args)),
+		subField: map[*sql.ScalarSub]string{}, bound: map[*sql.ColumnRef]sqlCol{}}
 	lf, err := b.query(q)
 	if err != nil {
 		return nil, sqlError(err)

@@ -24,6 +24,11 @@ type sqlBinder struct {
 	used   []bool
 	ctes   []map[string]*sqlCTE // WITH's queries, by folded name, the innermost last
 	seq    int                  // numbers the columns the binder names
+	// subField is the column a scalar subquery was joined in as.
+	subField map[*sql.ScalarSub]string
+	// bound is a column a correlated predicate names inside its subquery: the
+	// column of the subquery's frame it is.
+	bound map[*sql.ColumnRef]sqlCol
 }
 
 // sqlCol is a column a name in the query may refer to.
@@ -150,6 +155,26 @@ func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
 	for _, k := range order {
 		grouped = grouped || (k.hidden != nil && firstAggregate(k.hidden) != nil)
 	}
+	// Scalar subqueries, each a column joined in where it is evaluated: in an
+	// aggregate's argument, or anywhere in a query not grouped, before grouping;
+	// elsewhere after it.
+	var later []sql.Expr // the expressions bound after grouping
+	for _, o := range outs {
+		later = append(later, o.expr)
+	}
+	for _, k := range order {
+		if k.hidden != nil {
+			later = append(later, k.hidden)
+		}
+	}
+	if s.Having != nil {
+		later = append(later, s.Having)
+	}
+	for _, e := range later {
+		if lf, in, err = b.attachScalars(lf, in, e, func(inAgg bool) bool { return inAgg || !grouped }, false); err != nil {
+			return nil, err
+		}
+	}
 	sc := in
 	if grouped {
 		var keys []sql.Expr
@@ -229,12 +254,18 @@ func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
 			return nil, at(s, err)
 		}
 		sc = &sqlScope{schema: schema, groups: g}
-		if s.Having != nil {
-			e, err := b.boolean(s.Having, sc, "HAVING")
-			if err != nil {
+		for _, e := range later {
+			if e == s.Having {
+				continue // its terms are WHERE-like, bound below
+			}
+			if lf, sc, err = b.attachScalars(lf, sc, e, func(inAgg bool) bool { return !inAgg }, false); err != nil {
 				return nil, err
 			}
-			lf = lf.Filter(e)
+		}
+		if s.Having != nil {
+			if lf, sc, err = b.where(lf, sc, b.conjuncts(s.Having), "HAVING"); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -340,6 +371,9 @@ func quoteList(names []string) string {
 
 // resolve is the column ref names in sc.
 func (b *sqlBinder) resolve(ref *sql.ColumnRef, sc *sqlScope) (sqlCol, error) {
+	if c, ok := b.bound[ref]; ok {
+		return c, nil
+	}
 	var qual, name string
 	if len(ref.Parts) == 2 {
 		qual, name = foldName(ref.Parts[0].Name), ref.Parts[1].Name
