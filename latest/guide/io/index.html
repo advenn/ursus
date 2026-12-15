@@ -1993,8 +1993,28 @@ time literal prunes when it is cast to the column's own type, as it does for
 and an equality delete the rows equal to one of its rows in its columns, a null equal
 to a null, each where Iceberg's sequence numbers and partitions apply it. A file with
 position deletes is read whole before a filter, as its rows must be numbered.</p>
-<p>Not yet: format v3's deletion vectors are refused, as are data files in Avro or ORC and
-tables in object storage; a field nested in a struct, list or map is matched by name.</p>
+<p><code>lf.SinkIceberg(ctx, "warehouse/db/events")</code> appends a query's rows to a table, or
+makes the table where there is none: format v2, unpartitioned, of the frame's columns.
+The table is a path's, laid out as Hadoop's catalog and Spark's lay one out:
+<code>metadata/v&lt;N&gt;.metadata.json</code> and <code>version-hint.text</code>. Spark's Hadoop catalog and
+pyiceberg read what it writes. Each write commits the next metadata version. Where
+another writer committed first, it is refused with <code>ErrIcebergCommitConflict</code> and
+can be made again. <code>WithIcebergOverwrite()</code> replaces the table's rows instead, and
+time travel still reads the snapshots before. A partitioned table is written by its
+spec, under any of Iceberg's transforms, a file a partition.
+<code>WithIcebergOverwritePartitions()</code> replaces only the partitions the query writes to,
+as Spark's <code>overwritePartitions()</code>, and keeps the rest. A table a catalog holds is
+refused for now.</p>
+<p><code>ScanIcebergFS(ctx, fsys, "lake/events")</code> reads a table through any <code>fs.FS</code>. Each
+file the metadata names is read at its path below the table's location, whatever its
+scheme. So a table copied out of S3, embedded in a binary or served by an <code>fs.FS</code>
+over an object store reads where it lies.</p>
+<p><code>ScanIcebergCatalog(ctx, &amp;ursus.IcebergCatalog{URI: "http://localhost:8181"},
+"db.events")</code> reads a table through an Iceberg REST catalog. Authentication is your
+<code>http.Client</code>'s, through its RoundTripper. <code>Storage</code> maps a table's location (and the
+catalog's vended config) to the <code>fs.FS</code> its files are read in. Writing through a
+catalog is not done yet.</p>
+<p>Not yet: format v3's deletion vectors are refused, as are data files in Avro or ORC; a field nested in a struct, list or map is matched by name.</p>
 <h2 id="from-object-storage">From object storage<a class="headerlink" href="#from-object-storage" title="Permanent link">&para;</a></h2>
 <p>ursus has no S3 or GCS client of its own: each store wants its vendor's SDK, and ursus
 takes on none. <code>ScanParquetFrom</code> reads through any <code>io.ReaderAt</code>
