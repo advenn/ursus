@@ -64,6 +64,15 @@ On master after v0.9.1: v0.10's theme, SQL in DuckDB's dialect
   correlation by other than equalities in a scalar subquery and a scalar subquery
   that may give other than one row are refused by name. All 22 PDS-H queries now
   answer as DuckDB 1.5.5 does over the corpus's small tables.
+- **SQL windows, QUALIFY and set operations** (579): `row_number`, `rank` and
+  `dense_rank` over `PARTITION BY … ORDER BY …` (nulls each other's peers, as
+  DuckDB ranks them), the aggregates over `PARTITION BY`, `QUALIFY` (naming the
+  select list's aliases too), `UNION [ALL]`, `INTERSECT` and `EXCEPT` (distinct,
+  nulls equal, INTERSECT binding tighter), and `corr`. A frame, a running aggregate
+  (ORDER BY in an aggregate's OVER), a named window, `lag` and the other window
+  functions, `INTERSECT ALL`, `EXCEPT ALL` and `UNION BY NAME` are refused by name.
+  h2o's gb8 and gb9 join the recorded corpus: all 37 bench queries now answer as
+  DuckDB does.
 
 ---
 

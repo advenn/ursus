@@ -399,7 +399,7 @@ def cases() -> list[Case]:
     g1 = {"g1": table_g1()}
     q("pdsh_q1", bench("pdsh/q1.sql"), inputs=li, float="rel:1e-9")
     q("pdsh_q6", bench("pdsh/q6.sql"), inputs=li, float="rel:1e-9")
-    for gb in ["gb1", "gb2", "gb3", "gb4", "gb5", "gb6", "gb7", "gb10"]:
+    for gb in ["gb1", "gb2", "gb3", "gb4", "gb5", "gb6", "gb7", "gb8", "gb9", "gb10"]:
         q(f"h2o_{gb}", bench(f"h2o/{gb}.sql"), inputs=g1, order="set", float="rel:1e-9")
 
     # Step 577: joins, subqueries in FROM, WITH, LIKE, EXTRACT, SUBSTRING.
@@ -498,7 +498,52 @@ def cases() -> list[Case]:
     q("subquery_in_derived", "SELECT k, count(*) AS n FROM (SELECT s AS k FROM t WHERE EXISTS "
       "(SELECT * FROM u WHERE u.id = t.id)) AS x GROUP BY k ORDER BY k", inputs=tu)
 
+    # Step 579: windows, QUALIFY, set operations, corr.
+    q("win_row_number", "SELECT id, s, row_number() OVER (PARTITION BY s ORDER BY id) AS rn FROM t ORDER BY id")
+    q("win_row_number_nulls", "SELECT id, row_number() OVER (ORDER BY f DESC NULLS FIRST, id) AS rn, "
+      "row_number() OVER (PARTITION BY b ORDER BY f, id DESC) AS rb FROM t ORDER BY id")
+    q("win_rank", "SELECT id, rank() OVER (PARTITION BY b ORDER BY i32) AS r, "
+      "dense_rank() OVER (PARTITION BY b ORDER BY i32) AS d FROM t ORDER BY id")
+    q("win_rank_desc", "SELECT id, rank() OVER (ORDER BY s DESC) AS r, dense_rank() OVER (ORDER BY s) AS d, "
+      "rank() OVER (ORDER BY s, i16) AS r2, rank() OVER (PARTITION BY s) AS r3 FROM t ORDER BY id")
+    q("win_aggregates", "SELECT id, sum(i32) OVER (PARTITION BY s) AS a, count(*) OVER () AS n, "
+      "avg(f) OVER (PARTITION BY b) AS m, max(i16) OVER (PARTITION BY s, b) AS x, count(i32) OVER (PARTITION BY s) AS c "
+      "FROM t ORDER BY id", float="rel:1e-12")
+    q("win_expression", "SELECT id, i32 - avg(i32) OVER (PARTITION BY s) AS dev, "
+      "row_number() OVER (ORDER BY id) * 10 AS ten FROM t ORDER BY id", float="rel:1e-12")
+    q("qualify", "SELECT id, s FROM t QUALIFY row_number() OVER (PARTITION BY s ORDER BY id DESC) = 1 "
+      "ORDER BY s NULLS FIRST")
+    q("qualify_alias", "SELECT id, s, rank() OVER (PARTITION BY s ORDER BY i32) AS r FROM t QUALIFY r <= 2 ORDER BY id")
+    q("win_grouped", "SELECT s, count(*) AS n, rank() OVER (ORDER BY count(*) DESC) AS r FROM t GROUP BY s "
+      "ORDER BY s NULLS FIRST")
+    q("win_derived", "SELECT s, id FROM (SELECT s, id, row_number() OVER (PARTITION BY s ORDER BY f DESC, id) AS k "
+      "FROM t WHERE f IS NOT NULL) AS x WHERE k <= 2 ORDER BY s, id")
+    q("names_window", "SELECT id, row_number() OVER (PARTITION BY s ORDER BY id DESC), sum(i32) OVER (PARTITION BY s), "
+      "rank() OVER (ORDER BY i32 NULLS FIRST), count(*) OVER () FROM t ORDER BY id")
+    q("corr", "SELECT s, corr(i32, f) AS r, corr(f, i16) AS r2 FROM t GROUP BY s ORDER BY s NULLS FIRST",
+      float="rel:1e-9")
+    q("union_all", "SELECT id FROM t WHERE id < 5 UNION ALL SELECT id FROM u ORDER BY id NULLS FIRST", inputs=tu)
+    q("union", "SELECT s FROM t UNION SELECT s FROM u", inputs=tu, order="set")
+    q("intersect", "SELECT s FROM t INTERSECT SELECT s FROM u ORDER BY s NULLS FIRST", inputs=tu)
+    q("except", "SELECT id FROM t EXCEPT SELECT id FROM u ORDER BY id", inputs=tu)
+    q("set_precedence", "SELECT id FROM t WHERE id < 10 UNION SELECT id FROM u INTERSECT SELECT id FROM t WHERE id > 5 "
+      "ORDER BY 1 NULLS FIRST", inputs=tu)
+    q("union_names", "SELECT id AS k, s FROM t WHERE id < 3 UNION ALL SELECT w, s FROM u WHERE w > 8 ORDER BY k, s",
+      inputs=tu)
+    q("union_limit", "SELECT id FROM t UNION SELECT id FROM u ORDER BY id DESC NULLS LAST LIMIT 3 OFFSET 1", inputs=tu)
+    q("union_in_subquery", "SELECT id FROM t WHERE i32 IN (SELECT id FROM u WHERE w > 5 UNION SELECT i32 FROM t "
+      "WHERE id > 35) ORDER BY id", inputs=tu)
+    q("union_cte", "WITH a AS (SELECT id FROM t UNION ALL SELECT id FROM u) SELECT count(*) AS n, count(id) AS m FROM a",
+      inputs=tu)
+
     # Outside what this step answers: DuckDB answers each, ursus refuses it by name.
+    refused("refuse_window_frame", "SELECT sum(i32) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) "
+            "AS x FROM t", "a window frame")
+    refused("refuse_running_sum", "SELECT sum(i32) OVER (ORDER BY id) AS x FROM t", "a running sum")
+    refused("refuse_lag", "SELECT lag(i32) OVER (ORDER BY id) AS x FROM t", "the window function lag")
+    refused("refuse_named_window", "SELECT row_number() OVER w AS x FROM t WINDOW w AS (ORDER BY id)", "a named window")
+    refused("refuse_intersect_all", "SELECT id FROM t INTERSECT ALL SELECT id FROM t", "INTERSECT ALL")
+    refused("refuse_union_by_name", "SELECT id FROM t UNION BY NAME SELECT id FROM t", "UNION BY NAME")
     refused("refuse_correlated_in", "SELECT id FROM t WHERE id IN (SELECT id FROM t AS v WHERE v.i32 = t.i32)",
             "a correlated IN")
     refused("refuse_exists_under_or", "SELECT id FROM t WHERE i32 > 0 OR EXISTS (SELECT * FROM t AS v)",
@@ -511,8 +556,6 @@ def cases() -> list[Case]:
             "WHERE v.id < t.id)", "correlation other than equalities")
     refused("refuse_correlated_having", "SELECT id FROM t WHERE i32 >= (SELECT max(i32) FROM t AS v "
             "WHERE v.s = t.s GROUP BY v.s HAVING count(*) > 1)", "a correlated subquery with GROUP BY or HAVING")
-    refused("refuse_window", "SELECT id, row_number() OVER (ORDER BY id) FROM t", "OVER")
-    refused("refuse_union", "SELECT id FROM t UNION SELECT id FROM t", "UNION")
     refused("refuse_table_function", "SELECT * FROM range(3)", "the table function range")
     refused("refuse_natural_join", "SELECT * FROM t NATURAL JOIN t AS v", "NATURAL JOIN")
     refused("refuse_left_join_left_term", "SELECT t.id FROM t LEFT JOIN t AS v ON t.id = v.id AND t.i32 > 0", "LEFT JOIN's ON")

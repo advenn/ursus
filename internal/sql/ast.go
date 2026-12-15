@@ -14,11 +14,13 @@ type Node interface {
 	At() Pos
 }
 
-// Query is a whole query: its WITH, its SELECT, its order, its limit.
+// Query is a whole query: its WITH, its SELECT or set operation, its order, its
+// limit.
 type Query struct {
 	P       Pos
 	With    []*CTE
-	Body    *Select
+	Body    *Select // nil where Set is not
+	Set     *SetOp
 	OrderBy []*OrderItem
 	// OrderAll is ORDER BY ALL, its direction and nulls in its one item (Expr nil).
 	OrderAll *OrderItem
@@ -36,6 +38,7 @@ type Select struct {
 	GroupBy    []Expr
 	GroupByAll bool
 	Having     Expr
+	Qualify    Expr
 }
 
 // SelectItem is an expression of the select list, or a star.
@@ -61,6 +64,25 @@ type OrderItem struct {
 	Desc       bool
 	NullsFirst *bool // nil: DuckDB's default, last
 }
+
+// SetOp is l UNION [ALL] r, l INTERSECT r or l EXCEPT r; each side a Query without
+// ORDER BY or LIMIT.
+type SetOp struct {
+	P           Pos
+	Op          string // UNION, INTERSECT, EXCEPT
+	All         bool
+	Left, Right *Query
+}
+
+// Window is OVER (PARTITION BY … ORDER BY …).
+type Window struct {
+	P         Pos
+	Partition []Expr
+	Order     []*OrderItem
+}
+
+func (n *SetOp) At() Pos  { return n.P }
+func (n *Window) At() Pos { return n.P }
 
 // FromItem is an item of FROM: a table, a subquery, or a join of two.
 type FromItem interface {
@@ -285,6 +307,7 @@ type Func struct {
 	Star     bool
 	Distinct bool
 	Filter   Expr
+	Over     *Window // nil for a plain call
 }
 
 // TypeName is a type: Name is DuckDB's (upper case), Params its parameters. Written
@@ -385,6 +408,12 @@ func Children(e Expr) []Expr {
 		out := append([]Expr(nil), n.Args...)
 		if n.Filter != nil {
 			out = append(out, n.Filter)
+		}
+		if n.Over != nil {
+			out = append(out, n.Over.Partition...)
+			for _, o := range n.Over.Order {
+				out = append(out, o.Expr)
+			}
 		}
 		return out
 	}
