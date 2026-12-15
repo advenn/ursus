@@ -25,20 +25,24 @@ import (
 var sqlAggregates = map[string]bool{
 	"count": true, "sum": true, "avg": true, "mean": true, "min": true, "max": true,
 	"stddev": true, "stddev_samp": true, "stddev_pop": true, "variance": true, "var_samp": true, "var_pop": true,
-	"median": true, "quantile_cont": true,
+	"median": true, "quantile_cont": true, "corr": true,
 }
 
 // sqlAggregateNames are DuckDB's aggregate functions ursus does not bind yet,
 // refused as aggregates rather than as unknown functions.
 var sqlAggregateNames = map[string]bool{
 	"string_agg": true, "list": true, "array_agg": true, "first": true, "last": true, "any_value": true,
-	"arg_min": true, "arg_max": true, "bool_and": true, "bool_or": true, "corr": true, "covar_pop": true,
+	"arg_min": true, "arg_max": true, "bool_and": true, "bool_or": true, "covar_pop": true,
 	"covar_samp": true, "quantile_disc": true, "mode": true, "product": true, "approx_count_distinct": true,
 	"bit_and": true, "bit_or": true, "group_concat": true, "listagg": true, "count_if": true, "entropy": true,
 	"kurtosis": true, "skewness": true, "regr_slope": true, "histogram": true, "fsum": true, "favg": true,
 }
 
-func isAggregate(f *sql.Func) bool { return sqlAggregates[f.Name] || sqlAggregateNames[f.Name] }
+// isAggregate reports whether f aggregates rows into one; over a window it does
+// not.
+func isAggregate(f *sql.Func) bool {
+	return f.Over == nil && (sqlAggregates[f.Name] || sqlAggregateNames[f.Name])
+}
 
 // firstAggregate is the first aggregate call in e, or nil.
 func firstAggregate(e sql.Expr) *sql.Func {
@@ -194,6 +198,10 @@ func (b *sqlBinder) expr(e sql.Expr, sc *sqlScope) (Expr, error) {
 	case *sql.ColumnRef:
 		c, err := b.resolve(n, sc)
 		if err != nil {
+			// QUALIFY may name a result column by its alias.
+			if a, ok := b.aliases[foldName(n.Parts[0].Name)]; ok && len(n.Parts) == 1 && !b.holds(n, sc) {
+				return b.expr(a, sc)
+			}
 			return Expr{}, err
 		}
 		return Col(c.field), nil
@@ -305,6 +313,13 @@ func (b *sqlBinder) expr(e sql.Expr, sc *sqlScope) (Expr, error) {
 		}
 		return x.Cast(dt), nil
 	case *sql.Func:
+		if n.Over != nil {
+			if f, ok := b.winField[n]; ok {
+				return Col(f), nil
+			}
+			return Expr{}, sql.Errorf(n.P, uerr.KindValue, "a window function, %s, where none may be", n.Name).
+				Hint("windows are computed after WHERE, GROUP BY and HAVING; QUALIFY filters by one")
+		}
 		if isAggregate(n) {
 			return Expr{}, sql.Errorf(n.P, uerr.KindValue, "an aggregate, %s, where no aggregate may be", n.Name)
 		}
@@ -698,7 +713,7 @@ func (b *sqlBinder) aggregate(f *sql.Func, in *sqlScope) (Expr, error) {
 		return Expr{}, sql.Errorf(f.P, uerr.KindValue, "%s(*): only count takes *", f.Name)
 	}
 	want := 1
-	if f.Name == "quantile_cont" {
+	if f.Name == "quantile_cont" || f.Name == "corr" {
 		want = 2
 	}
 	if len(f.Args) != want {
@@ -707,6 +722,21 @@ func (b *sqlBinder) aggregate(f *sql.Func, in *sqlScope) (Expr, error) {
 	x, err := b.expr(f.Args[0], in)
 	if err != nil {
 		return Expr{}, err
+	}
+	if f.Name == "corr" {
+		// Pairs of which either is null are left out, as DuckDB leaves them.
+		if f.Distinct {
+			return Expr{}, sql.Errorf(f.P, uerr.KindUnsupported, "corr(DISTINCT …) is not supported")
+		}
+		y, err := b.expr(f.Args[1], in)
+		if err != nil {
+			return Expr{}, err
+		}
+		keep := x.IsNotNull().And(y.IsNotNull())
+		if filter != nil {
+			keep = keep.And(*filter)
+		}
+		return Corr(x.Cast(dtype.Float64).Filter(keep), y.Cast(dtype.Float64).Filter(keep)), nil
 	}
 	if filter != nil {
 		x = x.Filter(*filter)

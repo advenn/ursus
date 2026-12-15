@@ -244,6 +244,39 @@ func printTo(sb *strings.Builder, e Expr, col func(*ColumnRef) string) {
 			printTo(sb, n.Filter, col)
 			sb.WriteString(")")
 		}
+		if w := n.Over; w != nil {
+			sb.WriteString(" OVER (")
+			for i, p := range w.Partition {
+				if i == 0 {
+					sb.WriteString("PARTITION BY ")
+				} else {
+					sb.WriteString(", ")
+				}
+				printTo(sb, p, col)
+			}
+			for i, o := range w.Order {
+				switch {
+				case i > 0:
+					sb.WriteString(", ")
+				case len(w.Partition) > 0:
+					sb.WriteString(" ORDER BY ")
+				default:
+					sb.WriteString("ORDER BY ")
+				}
+				printTo(sb, o.Expr, col)
+				if o.Desc {
+					sb.WriteString(" DESC")
+				}
+				if o.NullsFirst != nil {
+					if *o.NullsFirst {
+						sb.WriteString(" NULLS FIRST")
+					} else {
+						sb.WriteString(" NULLS LAST")
+					}
+				}
+			}
+			sb.WriteString(")")
+		}
 	}
 }
 
@@ -352,6 +385,14 @@ func QueryString(q *Query) string {
 			sb.WriteString(quoteIdent(c.Name.Name) + " AS (" + QueryString(c.Query) + ")")
 		}
 		sb.WriteString(" ")
+	}
+	if q.Set != nil {
+		sb.WriteString(QueryString(q.Set.Left) + " " + q.Set.Op + " ")
+		if q.Set.All {
+			sb.WriteString("ALL ")
+		}
+		sb.WriteString(QueryString(q.Set.Right))
+		return sb.String()
 	}
 	s := q.Body
 	sb.WriteString("SELECT ")

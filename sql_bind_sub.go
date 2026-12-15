@@ -132,6 +132,9 @@ func widen(sc *sqlScope, schema *dtype.Schema) *sqlScope {
 // expression, without GROUP BY, HAVING, LIMIT or OFFSET.
 func oneAggregate(q *sql.Query) bool {
 	s := q.Body
+	if s == nil {
+		return false
+	}
 	return len(s.GroupBy) == 0 && !s.GroupByAll && s.Having == nil && q.Limit == nil && q.Offset == nil &&
 		len(s.Items) == 1 && s.Items[0].Star == nil && firstAggregate(s.Items[0].Expr) != nil
 }
@@ -459,7 +462,7 @@ func (b *sqlBinder) in(lf *LazyFrame, sc *sqlScope, n *sql.InSubquery, not bool)
 // nil where q names none of outer's columns. A correlation is a conjunct of q's
 // WHERE; q naming an outer column elsewhere is refused.
 func (b *sqlBinder) correlation(q *sql.Query, outer *sqlScope) (*sqlCorr, error) {
-	if len(q.With) > 0 || len(q.Body.From) == 0 {
+	if q.Set != nil || len(q.With) > 0 || len(q.Body.From) == 0 {
 		return nil, nil
 	}
 	grouped := outer.groups != nil

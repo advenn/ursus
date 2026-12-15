@@ -44,6 +44,7 @@ type parser struct {
 	depth  int
 	params int  // the ? seen so far
 	dollar bool // a $n seen
+	sets   int  // the set operations seen so far
 }
 
 func (p *parser) peek() token { return p.toks[p.i] }
@@ -202,14 +203,11 @@ func (p *parser) query() (*Query, error) {
 		return nil, Errorf(t.pos, uerr.KindUnsupported, "%s: only queries are run, not other statements", w).
 			Hint("a query is a SELECT; tables are the frames registered with the SQLContext")
 	}
-	body, err := p.selectCore()
+	q, err := p.setExpr()
 	if err != nil {
 		return nil, err
 	}
-	q := &Query{P: t.pos, With: with, Body: body}
-	if u := p.peek(); u.is("UNION") || u.is("INTERSECT") || u.is("EXCEPT") {
-		return nil, unsupported(u.pos, strings.ToUpper(u.text))
-	}
+	q.P, q.With = t.pos, with
 	if p.peek().is("ORDER") {
 		p.next()
 		if err := p.expect("BY"); err != nil {
@@ -258,6 +256,90 @@ func (p *parser) query() (*Query, error) {
 			return q, nil
 		}
 	}
+}
+
+// setExpr is SELECTs joined by UNION and EXCEPT, of INTERSECTs, left to right:
+// INTERSECT binds the tighter, as in PostgreSQL's grammar.
+func (p *parser) setExpr() (*Query, error) {
+	l, err := p.intersectTerm()
+	if err != nil {
+		return nil, err
+	}
+	for u := p.peek(); u.is("UNION") || u.is("EXCEPT"); u = p.peek() {
+		op, err := p.setOp()
+		if err != nil {
+			return nil, err
+		}
+		r, err := p.intersectTerm()
+		if err != nil {
+			return nil, err
+		}
+		op.Left, op.Right = l, r
+		l = &Query{P: op.P, Set: op}
+	}
+	return l, nil
+}
+
+func (p *parser) intersectTerm() (*Query, error) {
+	l, err := p.selectTerm()
+	if err != nil {
+		return nil, err
+	}
+	for p.peek().is("INTERSECT") {
+		op, err := p.setOp()
+		if err != nil {
+			return nil, err
+		}
+		r, err := p.selectTerm()
+		if err != nil {
+			return nil, err
+		}
+		op.Left, op.Right = l, r
+		l = &Query{P: op.P, Set: op}
+	}
+	return l, nil
+}
+
+// setOp is UNION, INTERSECT or EXCEPT, and ALL or DISTINCT.
+func (p *parser) setOp() (*SetOp, error) {
+	t := p.next()
+	op := &SetOp{P: t.pos, Op: strings.ToUpper(t.text)}
+	switch u := p.peek(); {
+	case u.is("ALL"):
+		p.next()
+		op.All = true
+		if op.Op != "UNION" {
+			return nil, unsupported(u.pos, op.Op+" ALL")
+		}
+	case u.is("DISTINCT"):
+		p.next()
+	case u.is("BY"):
+		return nil, unsupported(u.pos, op.Op+" BY NAME")
+	}
+	// Each set operation nests the query below it once more.
+	if p.sets++; p.sets > MaxDepth {
+		return nil, Errorf(t.pos, uerr.KindValue, "more than %d set operations", MaxDepth)
+	}
+	return op, nil
+}
+
+// selectTerm is one SELECT of a set operation.
+func (p *parser) selectTerm() (*Query, error) {
+	t := p.peek()
+	switch {
+	case t.op("("):
+		return nil, unsupported(t.pos, "a parenthesized query")
+	case !t.is("SELECT"):
+		if w := statementWord(t); w == "VALUES" || w == "FROM" {
+			return nil, unsupported(t.pos, w+" in a set operation")
+		}
+		return nil, p.expected("SELECT")
+	}
+	body, err := p.selectCore()
+	if err != nil {
+		return nil, err
+	}
+	return &Query{P: t.pos, Body: body}, nil
 }
 
 // cte is one name [(columns)] AS (query) of WITH.
@@ -444,8 +526,15 @@ func (p *parser) selectCore() (*Select, error) {
 		}
 		s.Having = e
 	}
-	if u := p.peek(); u.is("WINDOW") || u.is("QUALIFY") {
-		return nil, unsupported(u.pos, strings.ToUpper(u.text))
+	if u := p.peek(); u.is("WINDOW") {
+		return nil, unsupported(u.pos, "WINDOW")
+	}
+	if p.accept("QUALIFY") {
+		e, err := p.expr()
+		if err != nil {
+			return nil, err
+		}
+		s.Qualify = e
 	}
 	return s, nil
 }
@@ -1256,12 +1345,63 @@ func (p *parser) call(name *Ident) (Expr, error) {
 		}
 	}
 	if u := p.peek(); u.is("OVER") {
-		return nil, unsupported(u.pos, "a window function, OVER")
+		p.next()
+		w, err := p.window(u.pos)
+		if err != nil {
+			return nil, err
+		}
+		f.Over = w
 	}
 	if u := p.peek(); u.is("WITHIN") || u.is("RESPECT") || u.is("IGNORE") {
 		return nil, unsupported(u.pos, strings.ToUpper(u.text))
 	}
 	return f, nil
+}
+
+// window is OVER's ( [PARTITION BY …] [ORDER BY …] ); a frame, or a named window,
+// is refused.
+func (p *parser) window(at Pos) (*Window, error) {
+	if t := p.peek(); t.kind == tIdent || t.kind == tQIdent {
+		return nil, unsupported(t.pos, "a named window")
+	}
+	if err := p.expectOp("("); err != nil {
+		return nil, err
+	}
+	w := &Window{P: at}
+	if p.accept("PARTITION") {
+		if err := p.expect("BY"); err != nil {
+			return nil, err
+		}
+		for {
+			e, err := p.expr()
+			if err != nil {
+				return nil, err
+			}
+			w.Partition = append(w.Partition, e)
+			if !p.acceptOp(",") {
+				break
+			}
+		}
+	}
+	if p.accept("ORDER") {
+		if err := p.expect("BY"); err != nil {
+			return nil, err
+		}
+		for {
+			it, err := p.orderItem()
+			if err != nil {
+				return nil, err
+			}
+			w.Order = append(w.Order, it)
+			if !p.acceptOp(",") {
+				break
+			}
+		}
+	}
+	if u := p.peek(); u.is("ROWS") || u.is("RANGE") || u.is("GROUPS") {
+		return nil, unsupported(u.pos, "a window frame, "+strings.ToUpper(u.text))
+	}
+	return w, p.expectOp(")")
 }
 
 func (p *parser) caseExpr() (Expr, error) {

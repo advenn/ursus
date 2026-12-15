@@ -26,6 +26,10 @@ type sqlBinder struct {
 	seq    int                  // numbers the columns the binder names
 	// subField is the column a scalar subquery was joined in as.
 	subField map[*sql.ScalarSub]string
+	// aliases are the select list's expressions by their names, while QUALIFY binds.
+	aliases map[string]sql.Expr
+	// winField is the column a window function was computed as.
+	winField map[*sql.Func]string
 	// bound is a column a correlated predicate names inside its subquery: the
 	// column of the subquery's frame it is.
 	bound map[*sql.ColumnRef]sqlCol
@@ -94,6 +98,9 @@ func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
 			}
 			scope[k] = &sqlCTE{lf: lf, names: names}
 		}
+	}
+	if q.Set != nil {
+		return b.setQuery(q)
 	}
 	s := q.Body
 	if len(s.From) == 0 {
@@ -267,6 +274,30 @@ func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
 				return nil, err
 			}
 		}
+	}
+
+	// Windows, each a column computed after grouping, and QUALIFY over them.
+	wins := append([]sql.Expr(nil), later...)
+	if s.Qualify != nil {
+		wins = append(wins, s.Qualify)
+	}
+	if lf, sc, err = b.attachWindows(lf, sc, wins, grouped); err != nil {
+		return nil, err
+	}
+	if s.Qualify != nil {
+		if hasSubquery(s.Qualify) {
+			return nil, sql.Errorf(s.Qualify.At(), uerr.KindUnsupported, "a subquery in QUALIFY is not supported")
+		}
+		b.aliases = map[string]sql.Expr{}
+		for _, o := range outs {
+			b.aliases[foldName(o.name)] = o.expr
+		}
+		e, err := b.boolean(s.Qualify, sc, "QUALIFY")
+		b.aliases = nil
+		if err != nil {
+			return nil, err
+		}
+		lf = lf.Filter(e)
 	}
 
 	// The select list, and ORDER BY's hidden keys beside it.
