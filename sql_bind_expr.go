@@ -724,7 +724,8 @@ func (b *sqlBinder) aggregate(f *sql.Func, in *sqlScope) (Expr, error) {
 		return Expr{}, err
 	}
 	if f.Name == "corr" {
-		// Pairs of which either is null are left out, as DuckDB leaves them.
+		// Pairs of which either is null are left out, as DuckDB leaves them; where
+		// no pair is left ursus's Corr is NaN and DuckDB's NULL.
 		if f.Distinct {
 			return Expr{}, sql.Errorf(f.P, uerr.KindUnsupported, "corr(DISTINCT …) is not supported")
 		}
@@ -732,11 +733,13 @@ func (b *sqlBinder) aggregate(f *sql.Func, in *sqlScope) (Expr, error) {
 		if err != nil {
 			return Expr{}, err
 		}
-		keep := x.IsNotNull().And(y.IsNotNull())
+		// Corr reads the rows where both are non-null; a FILTER nulls the others.
+		x, y = x.Cast(dtype.Float64), y.Cast(dtype.Float64)
 		if filter != nil {
-			keep = keep.And(*filter)
+			x = When(*filter).Then(x).Otherwise(Null(dtype.Float64))
+			y = When(*filter).Then(y).Otherwise(Null(dtype.Float64))
 		}
-		return Corr(x.Cast(dtype.Float64).Filter(keep), y.Cast(dtype.Float64).Filter(keep)), nil
+		return Corr(x, y), nil
 	}
 	if filter != nil {
 		x = x.Filter(*filter)
