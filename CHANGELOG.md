@@ -42,6 +42,18 @@ On master after v0.9.1: v0.10's theme, SQL in DuckDB's dialect
   registered: no file, no table function. Every answer is DuckDB 1.5.5's, recorded
   in a new oracle group, `sqlcorpus`, and a fuzz target, `FuzzSQL`, parses, binds and
   runs what the fuzzer writes.
+- **SQL joins, derived tables, WITH, LIKE and EXTRACT** (577): `JOIN … ON` and
+  `USING` (inner, `LEFT`, `RIGHT`, `FULL`, `CROSS`), comma joins, self-joins by
+  alias, subqueries in FROM with a column-alias list, `WITH` (not `RECURSIVE`),
+  `LIKE`/`ILIKE` and their `NOT`, `EXTRACT(field FROM x)`, `date_part`, `year(x)`
+  and its kin, and `SUBSTRING(s FROM i FOR n)`. A comma join is ordered by WHERE's
+  equalities, each table joining those before it on every equality between them, so
+  PDS-H's eight-table queries plan no cross product; an equality every branch of an
+  OR shares is a key too (q19). An outer join's ON condition on its inner side
+  filters that side first; one on its outer side is refused by name. `SELECT *` over
+  `USING` gives the merged column once, where DuckDB gives it. PDS-H's q3, q5,
+  q7–q10, q12–q14 and q19 and h2o's j1–j5 are recorded answers of DuckDB 1.5.5 over
+  small tables of the bench's types.
 
 ---
 

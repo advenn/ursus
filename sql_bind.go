@@ -22,6 +22,8 @@ type sqlBinder struct {
 	names  func() []string
 	args   []any
 	used   []bool
+	ctes   []map[string]*sqlCTE // WITH's queries, by folded name, the innermost last
+	seq    int                  // numbers the columns the binder names
 }
 
 // sqlCol is a column a name in the query may refer to.
@@ -30,6 +32,15 @@ type sqlCol struct {
 	name  string // its name, as its frame has it
 	key   string // its name, folded
 	field string // the column of the plan it is
+	// qualOnly is a column only its qualifier names: a side's of USING, whose
+	// name alone names the column USING merged.
+	qualOnly bool
+	// using marks a side's column of USING: an unqualified * gives, at the
+	// first of them, the column USING merged, as DuckDB's does.
+	using bool
+	// merged is the column USING merged: an unqualified * gives it at its sides'
+	// place, not at its own.
+	merged bool
 }
 
 // sqlScope is what an expression is bound in: the columns its names refer to, and
@@ -58,27 +69,34 @@ type sqlOut struct {
 }
 
 func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
-	s := q.Body
-	switch {
-	case len(s.From) == 0:
-		return nil, sql.Errorf(s.P, uerr.KindUnsupported, "a SELECT without FROM is not supported yet")
-	case len(s.From) > 1:
-		return nil, sql.Errorf(s.From[1].P, uerr.KindUnsupported, "a join is not supported yet")
+	if len(q.With) > 0 {
+		// WITH's queries, each bound once, in order: one may name those before it.
+		scope := map[string]*sqlCTE{}
+		b.ctes = append(b.ctes, scope)
+		defer func() { b.ctes = b.ctes[:len(b.ctes)-1] }()
+		for _, c := range q.With {
+			k := foldName(c.Name.Name)
+			if _, dup := scope[k]; dup {
+				return nil, sql.Errorf(c.P, uerr.KindValue, "WITH names two queries %q", c.Name.Name)
+			}
+			lf, err := b.query(c.Query)
+			if err != nil {
+				return nil, err
+			}
+			var names []string
+			for _, id := range c.Columns {
+				names = append(names, id.Name)
+			}
+			scope[k] = &sqlCTE{lf: lf, names: names}
+		}
 	}
-	lf, in, err := b.table(s.From[0])
+	s := q.Body
+	if len(s.From) == 0 {
+		return nil, sql.Errorf(s.P, uerr.KindUnsupported, "a SELECT without FROM is not supported yet")
+	}
+	lf, in, err := b.from(s)
 	if err != nil {
 		return nil, err
-	}
-	if s.Where != nil {
-		if f := firstAggregate(s.Where); f != nil {
-			return nil, sql.Errorf(f.P, uerr.KindValue, "an aggregate, %s, in WHERE", f.Name).
-				Hint("WHERE filters rows before they are grouped; HAVING filters the groups")
-		}
-		e, err := b.boolean(s.Where, in, "WHERE")
-		if err != nil {
-			return nil, err
-		}
-		lf = lf.Filter(e)
 	}
 
 	outs, err := b.expand(s.Items, in)
@@ -309,31 +327,6 @@ func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
 	return lf, nil
 }
 
-// table is a FROM item's frame and the scope of its columns.
-func (b *sqlBinder) table(tn *sql.TableName) (*LazyFrame, *sqlScope, error) {
-	t, ok := b.lookup(tn.Name.Name)
-	if !ok {
-		e := sql.Errorf(tn.P, uerr.KindSchema, "no table is named %q", tn.Name.Name)
-		if near := uerr.NearMatches(tn.Name.Name, b.names(), 3); len(near) > 0 {
-			e = e.Hint("did you mean %s?", quoteList(near))
-		}
-		return nil, nil, e
-	}
-	schema, err := t.lf.CollectSchema(b.ctx)
-	if err != nil {
-		return nil, nil, at(tn, err)
-	}
-	qual := foldName(tn.Name.Name)
-	if tn.Alias != nil {
-		qual = foldName(tn.Alias.Name)
-	}
-	sc := &sqlScope{schema: schema}
-	for _, f := range schema.All() {
-		sc.cols = append(sc.cols, sqlCol{table: qual, name: f.Name, key: foldName(f.Name), field: f.Name})
-	}
-	return t.lf, sc, nil
-}
-
 func quoteList(names []string) string {
 	out := ""
 	for i, n := range names {
@@ -356,7 +349,7 @@ func (b *sqlBinder) resolve(ref *sql.ColumnRef, sc *sqlScope) (sqlCol, error) {
 	key := foldName(name)
 	var found []sqlCol
 	for _, c := range sc.cols {
-		if c.key == key && (qual == "" || c.table == qual) {
+		if c.key == key && (qual == "" && !c.qualOnly || qual != "" && c.table == qual) {
 			found = append(found, c)
 		}
 	}
@@ -424,15 +417,30 @@ func (b *sqlBinder) expand(items []*sql.SelectItem, sc *sqlScope) ([]sqlOut, err
 			replaced[foldName(r.Alias.Name)] = r
 		}
 		n := 0
+		usingDone := map[string]bool{}
 		for _, c := range sc.cols {
 			if qual != "" && c.table != qual {
 				continue
+			}
+			ref := &sql.ColumnRef{P: st.P, Parts: []*sql.Ident{{P: st.P, Name: c.table}, {P: st.P, Name: c.name}}}
+			if qual == "" {
+				switch {
+				case c.merged && !c.qualOnly:
+					continue // given at its sides' place
+				case c.using:
+					if usingDone[c.key] {
+						continue
+					}
+					usingDone[c.key] = true
+					ref.Parts = ref.Parts[1:] // the column USING merged, named alone
+				case c.qualOnly:
+					continue
+				}
 			}
 			n++
 			if excluded[c.key] {
 				continue
 			}
-			ref := &sql.ColumnRef{P: st.P, Parts: []*sql.Ident{{P: st.P, Name: c.table}, {P: st.P, Name: c.name}}}
 			o := sqlOut{expr: ref, name: c.name, pos: st.P}
 			if r, ok := replaced[c.key]; ok {
 				o.expr = r.Expr

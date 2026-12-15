@@ -169,6 +169,18 @@ func printTo(sb *strings.Builder, e Expr, col func(*ColumnRef) string) {
 			sb.WriteString("NULL")
 		}
 		sb.WriteString(" END")
+	case *Like:
+		op := "~~"
+		if n.ILike {
+			op += "*"
+		}
+		if n.Not {
+			op = "!" + op
+		}
+		printTo(sb, &Binary{Op: op, L: n.X, R: n.Pattern}, col)
+	case *Extract:
+		// DuckDB reads EXTRACT(year FROM d) as date_part('year', d).
+		printTo(sb, &Func{Name: "date_part", Args: []Expr{&StringLit{Value: n.Field}, n.X}}, col)
 	case *Cast:
 		if n.Try {
 			sb.WriteString("TRY_CAST(")
@@ -184,8 +196,11 @@ func printTo(sb *strings.Builder, e Expr, col func(*ColumnRef) string) {
 			sb.WriteString("count_star()")
 		} else {
 			name := n.Name
-			if name == "coalesce" {
+			switch {
+			case name == "coalesce":
 				name = "COALESCE" // an operator of DuckDB's, not a function
+			case keywordFuncs[name]:
+				name = `"` + name + `"` // a keyword of the grammar, quoted
 			}
 			sb.WriteString(name)
 			sb.WriteString("(")
@@ -226,6 +241,11 @@ func isNumber(e Expr) bool {
 	}
 	return false
 }
+
+// keywordFuncs are the functions whose names are keywords of PostgreSQL's grammar,
+// which DuckDB quotes when it prints them.
+var keywordFuncs = map[string]bool{"substring": true, "nullif": true, "greatest": true, "least": true,
+	"left": true, "right": true, "trim": true, "position": true, "overlay": true}
 
 // negated is each comparison's negation.
 var negated = map[string]string{"=": "!=", "!=": "=", "<": ">=", ">=": "<", ">": "<=", "<=": ">"}

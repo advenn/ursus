@@ -14,9 +14,10 @@ type Node interface {
 	At() Pos
 }
 
-// Query is a whole query: its SELECT, its order, its limit.
+// Query is a whole query: its WITH, its SELECT, its order, its limit.
 type Query struct {
 	P       Pos
+	With    []*CTE
 	Body    *Select
 	OrderBy []*OrderItem
 	// OrderAll is ORDER BY ALL, its direction and nulls in its one item (Expr nil).
@@ -30,7 +31,7 @@ type Select struct {
 	P          Pos
 	Distinct   bool
 	Items      []*SelectItem
-	From       []*TableName // FROM's items, comma-separated
+	From       []FromItem // FROM's items, comma-separated
 	Where      Expr
 	GroupBy    []Expr
 	GroupByAll bool
@@ -61,12 +62,52 @@ type OrderItem struct {
 	NullsFirst *bool // nil: DuckDB's default, last
 }
 
-// TableName is a table named in FROM, and its alias.
-type TableName struct {
-	P     Pos
-	Name  *Ident
-	Alias *Ident
+// FromItem is an item of FROM: a table, a subquery, or a join of two.
+type FromItem interface {
+	Node
+	fromItem()
 }
+
+// TableName is a table named in FROM, its alias, and its columns' aliases.
+type TableName struct {
+	P       Pos
+	Name    *Ident
+	Alias   *Ident
+	Columns []*Ident
+}
+
+// Subquery is a query in FROM, its alias, and its columns' aliases.
+type Subquery struct {
+	P       Pos
+	Query   *Query
+	Alias   *Ident
+	Columns []*Ident
+}
+
+// Join is two items of FROM joined: Kind is INNER, LEFT, RIGHT, FULL or CROSS; On
+// or Using its condition.
+type Join struct {
+	P           Pos
+	Kind        string
+	Left, Right FromItem
+	On          Expr
+	Using       []*Ident
+}
+
+// CTE is a common table expression of WITH: a name, its columns' aliases, a query.
+type CTE struct {
+	P       Pos
+	Name    *Ident
+	Columns []*Ident
+	Query   *Query
+}
+
+func (*TableName) fromItem() {}
+func (*Subquery) fromItem()  {}
+func (*Join) fromItem()      {}
+func (n *Subquery) At() Pos  { return n.P }
+func (n *Join) At() Pos      { return n.P }
+func (n *CTE) At() Pos       { return n.P }
 
 // Ident is an identifier, as written; Quoted where it was "quoted".
 type Ident struct {
@@ -180,6 +221,20 @@ type InList struct {
 	Not  bool
 }
 
+// Like is x [NOT] LIKE pattern, or ILIKE.
+type Like struct {
+	P          Pos
+	X, Pattern Expr
+	Not, ILike bool
+}
+
+// Extract is EXTRACT(field FROM x); Field is lower case.
+type Extract struct {
+	P     Pos
+	Field string
+	X     Expr
+}
+
 // Case is CASE [operand] WHEN … THEN … [ELSE …] END.
 type Case struct {
 	P       Pos
@@ -239,6 +294,8 @@ func (n *IsDistinct) At() Pos { return n.P }
 func (n *Between) At() Pos    { return n.P }
 func (n *InList) At() Pos     { return n.P }
 func (n *Case) At() Pos       { return n.P }
+func (n *Like) At() Pos       { return n.P }
+func (n *Extract) At() Pos    { return n.P }
 func (n *Cast) At() Pos       { return n.P }
 func (n *Func) At() Pos       { return n.P }
 func (n *TypeName) At() Pos   { return n.P }
@@ -258,6 +315,8 @@ func (*IsDistinct) expr() {}
 func (*Between) expr()    {}
 func (*InList) expr()     {}
 func (*Case) expr()       {}
+func (*Like) expr()       {}
+func (*Extract) expr()    {}
 func (*Cast) expr()       {}
 func (*Func) expr()       {}
 
@@ -289,6 +348,10 @@ func Children(e Expr) []Expr {
 		}
 		return out
 	case *Cast:
+		return []Expr{n.X}
+	case *Like:
+		return []Expr{n.X, n.Pattern}
+	case *Extract:
 		return []Expr{n.X}
 	case *Func:
 		out := append([]Expr(nil), n.Args...)
