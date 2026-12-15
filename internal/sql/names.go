@@ -210,9 +210,12 @@ func printTo(sb *strings.Builder, e Expr, col func(*ColumnRef) string) {
 		sb.WriteString(TypeString(n.Type))
 		sb.WriteString(")")
 	case *Func:
-		if n.Star && n.Name == "count" {
+		switch {
+		case n.Star && n.Name == "count" && n.Over != nil:
+			sb.WriteString("count()") // DuckDB's window keeps count's own name
+		case n.Star && n.Name == "count":
 			sb.WriteString("count_star()")
-		} else {
+		default:
 			name := n.Name
 			switch {
 			case name == "coalesce":
