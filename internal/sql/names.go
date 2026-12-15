@@ -1,0 +1,274 @@
+package sql
+
+import (
+	"strconv"
+	"strings"
+)
+
+// Name is the name DuckDB gives the result column of an unaliased expression: the
+// expression printed as DuckDB prints its parse tree (ParsedExpression::ToString),
+// every operator in parentheses. A column is named by its last part as written.
+func Name(e Expr) string {
+	if c, ok := e.(*ColumnRef); ok {
+		return c.Parts[len(c.Parts)-1].Name
+	}
+	var sb strings.Builder
+	printTo(&sb, e, nil)
+	return sb.String()
+}
+
+// String is e printed as Name prints it, a column with its every part.
+func String(e Expr) string { return Format(e, nil) }
+
+// Format is e printed as String prints it, each column as col gives it where col
+// is not nil: a binder's canonical text of an expression, its columns resolved.
+func Format(e Expr, col func(*ColumnRef) string) string {
+	var sb strings.Builder
+	printTo(&sb, e, col)
+	return sb.String()
+}
+
+func printTo(sb *strings.Builder, e Expr, col func(*ColumnRef) string) {
+	switch n := e.(type) {
+	case *ColumnRef:
+		if col != nil {
+			sb.WriteString(col(n))
+			return
+		}
+		for i, p := range n.Parts {
+			if i > 0 {
+				sb.WriteByte('.')
+			}
+			sb.WriteString(quoteIdent(p.Name))
+		}
+	case *IntLit:
+		sb.WriteString(intText(n.Text))
+	case *NumLit:
+		sb.WriteString(numText(n.Text))
+	case *StringLit:
+		sb.WriteString(quoteString(n.Value))
+	case *BoolLit:
+		sb.WriteString(strconv.FormatBool(n.Value))
+	case *NullLit:
+		sb.WriteString("NULL")
+	case *TypedLit:
+		sb.WriteString("CAST(")
+		sb.WriteString(quoteString(n.Value))
+		sb.WriteString(" AS ")
+		sb.WriteString(TypeString(n.Type))
+		sb.WriteString(")")
+	case *Param:
+		sb.WriteString("$" + strconv.Itoa(n.Index+1))
+	case *Unary:
+		switch {
+		case n.Op == "NOT":
+			sb.WriteString("(NOT ")
+			printTo(sb, n.X, col)
+			sb.WriteString(")")
+		case n.Op == "-" && isNumber(n.X):
+			// DuckDB folds a negated number into the constant.
+			sb.WriteString("-")
+			printTo(sb, n.X, col)
+		default:
+			sb.WriteString(n.Op + "(")
+			printTo(sb, n.X, col)
+			sb.WriteString(")")
+		}
+	case *Binary:
+		if n.Op == "AND" || n.Op == "OR" {
+			// DuckDB flattens a chain of one conjunction into one node.
+			sb.WriteString("(")
+			for i, x := range flatten(n, n.Op) {
+				if i > 0 {
+					sb.WriteString(" " + n.Op + " ")
+				}
+				printTo(sb, x, col)
+			}
+			sb.WriteString(")")
+			return
+		}
+		sb.WriteString("(")
+		printTo(sb, n.L, col)
+		sb.WriteString(" " + n.Op + " ")
+		printTo(sb, n.R, col)
+		sb.WriteString(")")
+	case *IsNull:
+		sb.WriteString("(")
+		printTo(sb, n.X, col)
+		if n.Not {
+			sb.WriteString(" IS NOT NULL)")
+		} else {
+			sb.WriteString(" IS NULL)")
+		}
+	case *IsDistinct:
+		sb.WriteString("(")
+		printTo(sb, n.L, col)
+		if n.Not {
+			sb.WriteString(" IS NOT DISTINCT FROM ")
+		} else {
+			sb.WriteString(" IS DISTINCT FROM ")
+		}
+		printTo(sb, n.R, col)
+		sb.WriteString(")")
+	case *Between:
+		if n.Not {
+			sb.WriteString("(NOT ")
+		}
+		sb.WriteString("(")
+		printTo(sb, n.X, col)
+		sb.WriteString(" BETWEEN ")
+		printTo(sb, n.Lo, col)
+		sb.WriteString(" AND ")
+		printTo(sb, n.Hi, col)
+		sb.WriteString(")")
+		if n.Not {
+			sb.WriteString(")")
+		}
+	case *InList:
+		sb.WriteString("(")
+		printTo(sb, n.X, col)
+		if n.Not {
+			sb.WriteString(" NOT IN (")
+		} else {
+			sb.WriteString(" IN (")
+		}
+		for i, x := range n.List {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			printTo(sb, x, col)
+		}
+		sb.WriteString("))")
+	case *Case:
+		sb.WriteString("CASE")
+		for _, w := range n.Whens {
+			sb.WriteString(" WHEN ")
+			if n.Operand != nil {
+				printTo(sb, &Binary{Op: "=", L: n.Operand, R: w.Cond}, col)
+			} else {
+				printTo(sb, w.Cond, col)
+			}
+			sb.WriteString(" THEN ")
+			printTo(sb, w.Then, col)
+		}
+		sb.WriteString(" ELSE ")
+		if n.Else != nil {
+			printTo(sb, n.Else, col)
+		} else {
+			sb.WriteString("NULL")
+		}
+		sb.WriteString(" END")
+	case *Cast:
+		if n.Try {
+			sb.WriteString("TRY_CAST(")
+		} else {
+			sb.WriteString("CAST(")
+		}
+		printTo(sb, n.X, col)
+		sb.WriteString(" AS ")
+		sb.WriteString(TypeString(n.Type))
+		sb.WriteString(")")
+	case *Func:
+		if n.Star && n.Name == "count" {
+			sb.WriteString("count_star()")
+		} else {
+			sb.WriteString(n.Name)
+			sb.WriteString("(")
+			if n.Distinct {
+				sb.WriteString("DISTINCT ")
+			}
+			if n.Star {
+				sb.WriteString("*")
+			}
+			for i, x := range n.Args {
+				if i > 0 {
+					sb.WriteString(", ")
+				}
+				printTo(sb, x, col)
+			}
+			sb.WriteString(")")
+		}
+		if n.Filter != nil {
+			sb.WriteString(" FILTER (WHERE ")
+			printTo(sb, n.Filter, col)
+			sb.WriteString(")")
+		}
+	}
+}
+
+// flatten is the operands of a chain of op, left to right.
+func flatten(e Expr, op string) []Expr {
+	if b, ok := e.(*Binary); ok && b.Op == op {
+		return append(flatten(b.L, op), flatten(b.R, op)...)
+	}
+	return []Expr{e}
+}
+
+func isNumber(e Expr) bool {
+	switch e.(type) {
+	case *IntLit, *NumLit:
+		return true
+	}
+	return false
+}
+
+// TypeString is a type as DuckDB prints it: DECIMAL(15,2), VARCHAR.
+func TypeString(t *TypeName) string {
+	if len(t.Params) == 0 {
+		return t.Name
+	}
+	parts := make([]string, len(t.Params))
+	for i, p := range t.Params {
+		parts[i] = strconv.Itoa(p)
+	}
+	return t.Name + "(" + strings.Join(parts, ",") + ")"
+}
+
+// intText is an integer literal as DuckDB prints its value: no leading zeros.
+func intText(s string) string {
+	t := strings.TrimLeft(s, "0")
+	if t == "" {
+		return "0"
+	}
+	return t
+}
+
+// numText is a literal with a point or an exponent as DuckDB prints its value: a
+// DECIMAL's digits as written, its integer part's leading zeros dropped; a DOUBLE's
+// shortest text, with ".0" where it has no point.
+func numText(s string) string {
+	if strings.ContainsAny(s, "eE") {
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return s
+		}
+		t := strconv.FormatFloat(f, 'f', -1, 64)
+		if !strings.Contains(t, ".") {
+			t += ".0"
+		}
+		return t
+	}
+	ip, fp, _ := strings.Cut(s, ".")
+	return intText(ip) + "." + fp
+}
+
+// quoteString is s as a SQL string literal.
+func quoteString(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+// quoteIdent is a name as DuckDB writes it: quoted where it is not a plain
+// identifier, or is a reserved word.
+func quoteIdent(s string) string {
+	plain := s != ""
+	for i, r := range s {
+		if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || i > 0 && r >= '0' && r <= '9') {
+			plain = false
+			break
+		}
+	}
+	if plain && !reserved[strings.ToUpper(s)] {
+		return s
+	}
+	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+}

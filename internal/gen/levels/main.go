@@ -42,6 +42,7 @@ var levels = map[string]int{
 	// The fuzzing harness (step 508): uerr alone of ursus, so the internal tests of
 	// every package above uerr can use it, dtype's and i128's among them.
 	"internal/fuzzcheck": 1, // + uerr
+	"internal/sql":       1, // + uerr: a SQL query's lexer, parser and AST (step 576)
 
 	// Arrow IPC metadata walked before arrow-go reads it (step 519): uerr alone of
 	// ursus, so the root's IPC readers and Parquet's footer can both use it.
