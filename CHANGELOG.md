@@ -17,6 +17,34 @@ Step numbers below point at those records.
 
 ---
 
+## Unreleased — toward v0.10.0
+
+On master after v0.9.1: v0.10's theme, SQL in DuckDB's dialect
+([`v0.10-scope.md`](./context_files/v0.10-scope.md)), from step 575.
+
+### Added
+
+- **SQL over one table** (576): `NewSQLContext()`, `Register(name, lf)`,
+  `Execute(ctx, query, args...)`, and `LazyFrame.SQL(ctx, query, args...)` over a
+  table named `self`, bind a query in DuckDB's dialect to a `*LazyFrame`, built
+  through the same API a caller writes, so it shares the optimizer, the memory budget
+  and the spilling. This step binds one table: SELECT with stars, `EXCLUDE` and
+  `REPLACE`, WHERE, GROUP BY (`ALL` and positions), HAVING, an aggregate's
+  `FILTER (WHERE …)`, ORDER BY (`ALL`, positions, `NULLS FIRST`/`LAST`), LIMIT and
+  OFFSET, DISTINCT, CASE, CAST and `::`, `?` and `$n` parameters bound as values, and
+  the aggregates and scalar functions PDS-H's q1 and q6 and h2o's group-bys use.
+  Inside SQL, DuckDB's rules hold: nulls sort last, names match whatever their case,
+  `/` of integers is a float, `//` and `%` truncate, `count` is an Int64, `0.06` is a
+  DECIMAL, `IN` and `NOT IN` are three-valued, and an unaliased expression is named
+  as DuckDB names it. A refusal is a `*SQLError` with its line and column; what lies
+  outside the SQL answered so far, joins, subqueries, windows and set operations
+  among it, is refused with `ErrUnsupported`, naming it. SQL reads only the frames
+  registered: no file, no table function. Every answer is DuckDB 1.5.5's, recorded
+  in a new oracle group, `sqlcorpus`, and a fuzz target, `FuzzSQL`, parses, binds and
+  runs what the fuzzer writes.
+
+---
+
 ## v0.9.1 — 2026-12-15
 
 Everything since `v0.9.0` (2026-12-05): steps 568 to 573, released by step 574

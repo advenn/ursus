@@ -677,6 +677,10 @@ func TestEveryEntryPointRecovers(t *testing.T) {
 			if ft.IsVariadic() && j == ft.NumIn()-1 {
 				break
 			}
+			if name == "SQL" && ft.In(j) == reflect.TypeFor[string]() {
+				args = append(args, reflect.ValueOf("SELECT * FROM self")) // a query, not a path
+				continue
+			}
 			args = append(args, arg(ft.In(j)))
 		}
 

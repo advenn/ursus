@@ -1,0 +1,167 @@
+package ursus_test
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/advenn/ursus"
+	"github.com/advenn/ursus/ursustest"
+)
+
+// sqlRow is a row of the frame the SQL tests query.
+type sqlRow struct {
+	ID int64   `ursus:"id"`
+	K  *string `ursus:"k"`
+	V  *int64  `ursus:"v"`
+}
+
+func sqlFrame() *ursus.LazyFrame {
+	str := func(s string) *string { return &s }
+	num := func(n int64) *int64 { return &n }
+	return ursus.FromRows([]sqlRow{
+		{ID: 1, K: str("a"), V: num(4)}, {ID: 2, K: str("b"), V: nil}, {ID: 3, K: nil, V: num(-2)},
+		{ID: 4, K: str("a"), V: num(9)}, {ID: 5, K: str("b"), V: num(0)},
+	})
+}
+
+// TestSQLMatchesTheDSL (step 576): a SQL query over LazyFrame.SQL's self answers as
+// the DSL query it names, a differential: grouped, filtered, ordered with nulls
+// last, and its parameters bound as literals.
+func TestSQLMatchesTheDSL(t *testing.T) {
+	ctx := t.Context()
+	lf := sqlFrame()
+	c := ursus.Col
+	got, err := lf.SQL(ctx, `SELECT k, sum(v) AS total, count(*) AS n FROM self WHERE id > $1 GROUP BY k ORDER BY k`, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := lf.Filter(c("id").Gt(1)).GroupBy(c("k")).
+		Agg(c("v").Sum().Alias("total"), ursus.Len().Cast(ursus.Int64).Alias("n")).
+		Sort(ursus.Asc(c("k")).NullsLast())
+	g, err := got.Collect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := want.Collect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ursustest.AssertFrameEqual(t, g, w)
+}
+
+// TestSQLRefusals (step 576): what a query cannot be is refused with its kind, at
+// the place the query names it: the column each case's mark begins at.
+func TestSQLRefusals(t *testing.T) {
+	sc := ursus.NewSQLContext()
+	if err := sc.Register("Things", sqlFrame()); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		query string
+		kind  error
+		mark  string // the text the refusal points at
+	}{
+		{"SELECT nope FROM things", ursus.ErrSchema, "nope"},
+		{"SELECT id FROM thing", ursus.ErrSchema, "thing"},
+		{"SELECT id FROM things WHERE", ursus.ErrValue, ""},
+		{"SELECT id,\n  sum(v) FROM things", ursus.ErrValue, "id"},
+		{"SELECT id FROM things WHERE sum(v) > 1", ursus.ErrValue, "sum"},
+		{"SELECT id FROM things WHERE k", ursus.ErrType, "k"},
+		{"SELECT id FROM things ORDER BY 7", ursus.ErrValue, "7"},
+		{"SELECT id FROM things WHERE id = 'x' || 1", ursus.ErrType, "="},
+		{"SELECT id FROM things LIMIT $1", ursus.ErrValue, "$1"},
+		{"SELECT id FROM things WHERE id > ? AND id < $2", ursus.ErrValue, "$2"},
+		{"SELECT id FROM things /* open", ursus.ErrValue, "/*"},
+		{"SELECT 'open FROM things", ursus.ErrValue, "'open"},
+		{"SELECT id FROM things ORDER BY id NULLS MIDDLE", ursus.ErrValue, "MIDDLE"},
+		{"SELECT CAST(id AS DECIMAL(40, 2)) FROM things", ursus.ErrValue, "DECIMAL"},
+		{"SELECT id FROM things JOIN things USING (id)", ursus.ErrUnsupported, "JOIN"},
+		{"COPY things TO 'x.csv'", ursus.ErrUnsupported, "COPY"},
+		{"SELECT * FROM 'x.parquet'", ursus.ErrUnsupported, "'x.parquet'"},
+		{"SELECT getenv('HOME') FROM things", ursus.ErrUnsupported, "getenv"},
+		{"SELECT " + strings.Repeat("(", 300) + "1" + strings.Repeat(")", 300), ursus.ErrValue, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.query[:min(len(tc.query), 40)], func(t *testing.T) {
+			_, err := sc.Execute(t.Context(), tc.query)
+			if !errors.Is(err, tc.kind) {
+				t.Fatalf("refused with %v, not as %v", err, tc.kind)
+			}
+			var se *ursus.SQLError
+			if !errors.As(err, &se) {
+				t.Fatalf("%v is no *ursus.SQLError", err)
+			}
+			if tc.mark == "" {
+				return
+			}
+			line, col := placeOf(tc.query, tc.mark)
+			if se.Line != line || se.Column != col {
+				t.Fatalf("refused at %d:%d, not at %q's place %d:%d: %v", se.Line, se.Column, tc.mark, line, col, err)
+			}
+			var pub *ursus.Error
+			if !errors.As(err, &pub) || !strings.Contains(err.Error(), fmt.Sprintf("line %d, column %d", line, col)) {
+				t.Fatalf("%v names no place, or is no *ursus.Error", err)
+			}
+		})
+	}
+}
+
+// placeOf is the line and column, from 1, at which mark first begins in q.
+func placeOf(q, mark string) (int, int) {
+	i := strings.Index(q, mark)
+	before := q[:i]
+	line := strings.Count(before, "\n") + 1
+	return line, len([]rune(before[strings.LastIndex(before, "\n")+1:])) + 1
+}
+
+// TestSQLContextTables (step 576): a name registered twice, whatever its case, is
+// one table; Unregister removes it; a query binds against the tables registered when
+// it began, while others register and unregister around it.
+func TestSQLContextTables(t *testing.T) {
+	ctx := t.Context()
+	sc := ursus.NewSQLContext()
+	lf := sqlFrame()
+	for _, name := range []string{"things", "THINGS", "other"} {
+		if err := sc.Register(name, lf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if tables := sc.Tables(); len(tables) != 2 || tables[0] != "THINGS" {
+		t.Fatalf("tables %v: a name registered again, in another case, replaces the first", tables)
+	}
+	if !sc.Unregister("Other") || sc.Unregister("other") {
+		t.Fatal("Unregister removes a table once, whatever its name's case")
+	}
+	if err := sc.Register("x", nil); !errors.Is(err, ursus.ErrValue) {
+		t.Fatalf("a nil frame: %v", err)
+	}
+	want, err := lf.Collect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			name := fmt.Sprintf("t%d", i)
+			if err := sc.Register(name, lf); err != nil {
+				t.Error(err)
+			}
+			q, err := sc.Execute(ctx, "SELECT * FROM things ORDER BY id")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			got, err := q.Collect(ctx)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			ursustest.AssertFrameEqual(t, got, want)
+			sc.Unregister(name)
+		})
+	}
+	wg.Wait()
+}

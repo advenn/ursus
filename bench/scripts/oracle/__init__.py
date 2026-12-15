@@ -61,7 +61,9 @@ GROUPS = ["expressions", "format", "numodds", "rollmore", "dtmore",
           # step 558, Parquet maps
           "parquetmap",
           # step 563, I1 of v0.9: Apache Iceberg's Avro manifests
-          "avroiceberg"]
+          "avroiceberg",
+          # step 576, v0.10's SQL: DuckDB 1.5.5's answers
+          "sqlcorpus"]
 
 
 @dataclass

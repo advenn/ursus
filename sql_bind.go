@@ -1,0 +1,534 @@
+package ursus
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"strconv"
+
+	"github.com/advenn/ursus/dtype"
+	"github.com/advenn/ursus/internal/sql"
+	"github.com/advenn/ursus/internal/uerr"
+)
+
+// The binder (v0.10-scope.md §3): a parsed query to a LazyFrame, through the public
+// API. Columns are named in the plan by their frame's names; the columns the binder
+// makes itself, a group's keys and aggregates and ORDER BY's hidden keys, are named
+// __sql_…, and a final projection gives the result its names.
+
+type sqlBinder struct {
+	ctx    context.Context
+	lookup func(string) (sqlTable, bool)
+	names  func() []string
+	args   []any
+	used   []bool
+}
+
+// sqlCol is a column a name in the query may refer to.
+type sqlCol struct {
+	table string // the folded name of the table, or its alias, that qualifies it
+	name  string // its name, as its frame has it
+	key   string // its name, folded
+	field string // the column of the plan it is
+}
+
+// sqlScope is what an expression is bound in: the columns its names refer to, and
+// the schema of the frame it is computed over. Where groups is set, the expression
+// is computed after a GROUP BY: a group's key or aggregate is its column, and a name
+// that is neither is refused.
+type sqlScope struct {
+	cols   []sqlCol
+	schema *dtype.Schema
+	groups *sqlGroups
+}
+
+// sqlGroups are a grouped query's keys and aggregates, each by its canonical text
+// (canon), to the column the grouping computed it into.
+type sqlGroups struct {
+	keys map[string]string
+	aggs map[string]string
+	in   *sqlScope // the scope before grouping, the canonical text's
+}
+
+// sqlOut is an item of the select list, a star expanded.
+type sqlOut struct {
+	expr sql.Expr
+	name string
+	pos  sql.Pos
+}
+
+func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
+	s := q.Body
+	switch {
+	case len(s.From) == 0:
+		return nil, sql.Errorf(s.P, uerr.KindUnsupported, "a SELECT without FROM is not supported yet")
+	case len(s.From) > 1:
+		return nil, sql.Errorf(s.From[1].P, uerr.KindUnsupported, "a join is not supported yet")
+	}
+	lf, in, err := b.table(s.From[0])
+	if err != nil {
+		return nil, err
+	}
+	if s.Where != nil {
+		if f := firstAggregate(s.Where); f != nil {
+			return nil, sql.Errorf(f.P, uerr.KindValue, "an aggregate, %s, in WHERE", f.Name).
+				Hint("WHERE filters rows before they are grouped; HAVING filters the groups")
+		}
+		e, err := b.boolean(s.Where, in, "WHERE")
+		if err != nil {
+			return nil, err
+		}
+		lf = lf.Filter(e)
+	}
+
+	outs, err := b.expand(s.Items, in)
+	if err != nil {
+		return nil, err
+	}
+
+	// ORDER BY: an item that is a position or an output's name sorts by that
+	// output; any other is an expression of its own, a hidden column.
+	type orderKey struct {
+		item   *sql.OrderItem
+		out    int // the output it sorts by, or -1
+		hidden sql.Expr
+	}
+	var order []orderKey
+	if q.OrderAll != nil {
+		for i := range outs {
+			order = append(order, orderKey{item: q.OrderAll, out: i})
+		}
+	}
+	for _, it := range q.OrderBy {
+		k := orderKey{item: it, out: -1}
+		switch e := it.Expr.(type) {
+		case *sql.IntLit:
+			n, err := strconv.Atoi(e.Text)
+			if err != nil || n < 1 || n > len(outs) {
+				return nil, sql.Errorf(e.P, uerr.KindValue, "ORDER BY %s: the select list has %d items", e.Text, len(outs))
+			}
+			k.out = n - 1
+		case *sql.ColumnRef:
+			if len(e.Parts) == 1 {
+				for i, o := range outs {
+					if foldName(o.name) == foldName(e.Parts[0].Name) {
+						k.out = i
+						break
+					}
+				}
+			}
+		}
+		if k.out < 0 {
+			k.hidden = it.Expr
+		}
+		order = append(order, k)
+	}
+
+	// Grouping.
+	grouped := len(s.GroupBy) > 0 || s.GroupByAll || s.Having != nil
+	for _, o := range outs {
+		grouped = grouped || firstAggregate(o.expr) != nil
+	}
+	for _, k := range order {
+		grouped = grouped || (k.hidden != nil && firstAggregate(k.hidden) != nil)
+	}
+	sc := in
+	if grouped {
+		var keys []sql.Expr
+		if s.GroupByAll {
+			for _, o := range outs {
+				if firstAggregate(o.expr) == nil {
+					keys = append(keys, o.expr)
+				}
+			}
+		}
+		for _, g := range s.GroupBy {
+			k, err := b.groupKey(g, outs, in)
+			if err != nil {
+				return nil, err
+			}
+			keys = append(keys, k)
+		}
+		var aggs []*sql.Func
+		collect := func(e sql.Expr) error {
+			return collectAggregates(e, &aggs)
+		}
+		for _, o := range outs {
+			if err := collect(o.expr); err != nil {
+				return nil, err
+			}
+		}
+		if s.Having != nil {
+			if err := collect(s.Having); err != nil {
+				return nil, err
+			}
+		}
+		for _, k := range order {
+			if k.hidden != nil {
+				if err := collect(k.hidden); err != nil {
+					return nil, err
+				}
+			}
+		}
+		g := &sqlGroups{keys: map[string]string{}, aggs: map[string]string{}, in: in}
+		var keyExprs, aggExprs []Expr
+		for _, k := range keys {
+			c := b.canon(k, in)
+			if _, dup := g.keys[c]; dup {
+				continue
+			}
+			e, err := b.expr(k, in)
+			if err != nil {
+				return nil, err
+			}
+			name := fmt.Sprintf("__sql_k%d", len(keyExprs))
+			g.keys[c] = name
+			keyExprs = append(keyExprs, e.Alias(name))
+		}
+		for _, f := range aggs {
+			c := b.canon(f, in)
+			if _, dup := g.aggs[c]; dup {
+				continue
+			}
+			e, err := b.aggregate(f, in)
+			if err != nil {
+				return nil, err
+			}
+			name := fmt.Sprintf("__sql_a%d", len(aggExprs))
+			g.aggs[c] = name
+			aggExprs = append(aggExprs, e.Alias(name))
+		}
+		switch {
+		case len(keyExprs) == 0:
+			lf = lf.Select(aggExprs...)
+		case len(aggExprs) == 0:
+			lf = lf.Select(keyExprs...).Unique()
+		default:
+			lf = lf.GroupBy(keyExprs...).Agg(aggExprs...)
+		}
+		schema, err := lf.CollectSchema(b.ctx)
+		if err != nil {
+			return nil, at(s, err)
+		}
+		sc = &sqlScope{schema: schema, groups: g}
+		if s.Having != nil {
+			e, err := b.boolean(s.Having, sc, "HAVING")
+			if err != nil {
+				return nil, err
+			}
+			lf = lf.Filter(e)
+		}
+	}
+
+	// The select list, and ORDER BY's hidden keys beside it.
+	exprs := make([]Expr, 0, len(outs)+len(order))
+	seen := map[string]sql.Pos{}
+	for _, o := range outs {
+		if p, dup := seen[o.name]; dup {
+			return nil, sql.Errorf(o.pos, uerr.KindUnsupported, "two result columns are named %q, at %d:%d and here", o.name, p.Line, p.Col).
+				Hint("give one an alias, AS another name; a join's key shared by both sides is one column with USING")
+		}
+		seen[o.name] = o.pos
+		e, err := b.expr(o.expr, sc)
+		if err != nil {
+			return nil, err
+		}
+		// A result of no type, a NULL alone, is DuckDB's INTEGER.
+		if dt, err := typeOf(e, sc, o.expr); err == nil && dt.ID() == dtype.TypeNull {
+			e = e.Cast(dtype.Int32)
+		}
+		exprs = append(exprs, e.Alias(o.name))
+	}
+	var hidden []string
+	for i := range order {
+		if order[i].hidden == nil {
+			continue
+		}
+		if s.Distinct {
+			return nil, sql.Errorf(order[i].item.P, uerr.KindValue, "with SELECT DISTINCT, ORDER BY sorts by the select list's columns only").
+				Hint("name the column, or its position, of the select list")
+		}
+		e, err := b.expr(order[i].hidden, sc)
+		if err != nil {
+			return nil, err
+		}
+		name := fmt.Sprintf("__sql_o%d", len(hidden))
+		hidden = append(hidden, name)
+		exprs = append(exprs, e.Alias(name))
+		order[i].out = -1 - len(hidden) // -2 is hidden[0], -3 hidden[1], …
+	}
+	lf = lf.Select(exprs...)
+	if s.Distinct {
+		lf = lf.Unique()
+	}
+	if len(order) > 0 {
+		keys := make([]SortKey, len(order))
+		for i, k := range order {
+			col := ""
+			if k.out >= 0 {
+				col = outs[k.out].name
+			} else {
+				col = hidden[-k.out-2]
+			}
+			var key SortKey
+			if k.item.Desc {
+				key = Desc(Col(col))
+			} else {
+				key = Asc(Col(col))
+			}
+			if k.item.NullsFirst != nil && *k.item.NullsFirst {
+				key = key.NullsFirst()
+			} else {
+				key = key.NullsLast()
+			}
+			keys[i] = key
+		}
+		lf = lf.Sort(keys...)
+		if len(hidden) > 0 {
+			lf = lf.Drop(hidden...)
+		}
+	}
+	if q.Limit != nil || q.Offset != nil {
+		off, n := 0, math.MaxInt
+		if q.Offset != nil {
+			v, err := b.count(q.Offset, "OFFSET")
+			if err != nil {
+				return nil, err
+			}
+			off = v
+		}
+		if q.Limit != nil {
+			v, err := b.count(q.Limit, "LIMIT")
+			if err != nil {
+				return nil, err
+			}
+			n = v
+		}
+		lf = lf.Slice(off, n)
+	}
+	return lf, nil
+}
+
+// table is a FROM item's frame and the scope of its columns.
+func (b *sqlBinder) table(tn *sql.TableName) (*LazyFrame, *sqlScope, error) {
+	t, ok := b.lookup(tn.Name.Name)
+	if !ok {
+		e := sql.Errorf(tn.P, uerr.KindSchema, "no table is named %q", tn.Name.Name)
+		if near := uerr.NearMatches(tn.Name.Name, b.names(), 3); len(near) > 0 {
+			e = e.Hint("did you mean %s?", quoteList(near))
+		}
+		return nil, nil, e
+	}
+	schema, err := t.lf.CollectSchema(b.ctx)
+	if err != nil {
+		return nil, nil, at(tn, err)
+	}
+	qual := foldName(tn.Name.Name)
+	if tn.Alias != nil {
+		qual = foldName(tn.Alias.Name)
+	}
+	sc := &sqlScope{schema: schema}
+	for _, f := range schema.All() {
+		sc.cols = append(sc.cols, sqlCol{table: qual, name: f.Name, key: foldName(f.Name), field: f.Name})
+	}
+	return t.lf, sc, nil
+}
+
+func quoteList(names []string) string {
+	out := ""
+	for i, n := range names {
+		if i > 0 {
+			out += ", "
+		}
+		out += strconv.Quote(n)
+	}
+	return out
+}
+
+// resolve is the column ref names in sc.
+func (b *sqlBinder) resolve(ref *sql.ColumnRef, sc *sqlScope) (sqlCol, error) {
+	var qual, name string
+	if len(ref.Parts) == 2 {
+		qual, name = foldName(ref.Parts[0].Name), ref.Parts[1].Name
+	} else {
+		name = ref.Parts[0].Name
+	}
+	key := foldName(name)
+	var found []sqlCol
+	for _, c := range sc.cols {
+		if c.key == key && (qual == "" || c.table == qual) {
+			found = append(found, c)
+		}
+	}
+	switch len(found) {
+	case 1:
+		return found[0], nil
+	case 0:
+		e := sql.Errorf(ref.P, uerr.KindSchema, "no column is named %s", sql.String(ref))
+		var names []string
+		for _, c := range sc.cols {
+			names = append(names, c.name)
+		}
+		if near := uerr.NearMatches(name, names, 3); len(near) > 0 {
+			e = e.Hint("did you mean %s?", quoteList(near))
+		}
+		return sqlCol{}, e
+	}
+	return sqlCol{}, sql.Errorf(ref.P, uerr.KindSchema, "%s is ambiguous: %d columns are named so", sql.String(ref), len(found)).
+		Hint("qualify it with its table's name, or rename a column")
+}
+
+// expand is the select list, each star a column a column.
+func (b *sqlBinder) expand(items []*sql.SelectItem, sc *sqlScope) ([]sqlOut, error) {
+	var outs []sqlOut
+	for _, it := range items {
+		if it.Star == nil {
+			o := sqlOut{expr: it.Expr, pos: it.P}
+			switch ref, isRef := it.Expr.(*sql.ColumnRef); {
+			case it.Alias != nil:
+				o.name = it.Alias.Name
+			case isRef:
+				// A column is named as its table names it, not as the query
+				// writes it.
+				o.name = sql.Name(it.Expr)
+				if c, err := b.resolve(ref, sc); err == nil {
+					o.name = c.name
+				}
+			default:
+				o.name = sql.Name(it.Expr)
+			}
+			outs = append(outs, o)
+			continue
+		}
+		st := it.Star
+		qual := ""
+		if st.Table != nil {
+			qual = foldName(st.Table.Name)
+		}
+		excluded := map[string]bool{}
+		for _, x := range st.Exclude {
+			k := foldName(x.Name)
+			hit := false
+			for _, c := range sc.cols {
+				if c.key == k && (qual == "" || c.table == qual) {
+					hit = true
+				}
+			}
+			if !hit {
+				return nil, sql.Errorf(x.P, uerr.KindSchema, "EXCLUDE names %q, which * does not hold", x.Name)
+			}
+			excluded[k] = true
+		}
+		replaced := map[string]*sql.SelectItem{}
+		for _, r := range st.Replace {
+			replaced[foldName(r.Alias.Name)] = r
+		}
+		n := 0
+		for _, c := range sc.cols {
+			if qual != "" && c.table != qual {
+				continue
+			}
+			n++
+			if excluded[c.key] {
+				continue
+			}
+			ref := &sql.ColumnRef{P: st.P, Parts: []*sql.Ident{{P: st.P, Name: c.table}, {P: st.P, Name: c.name}}}
+			o := sqlOut{expr: ref, name: c.name, pos: st.P}
+			if r, ok := replaced[c.key]; ok {
+				o.expr = r.Expr
+				delete(replaced, c.key)
+			}
+			outs = append(outs, o)
+		}
+		if qual != "" && n == 0 {
+			return nil, sql.Errorf(st.P, uerr.KindSchema, "no table is named %q", st.Table.Name)
+		}
+		for _, r := range replaced {
+			return nil, sql.Errorf(r.P, uerr.KindSchema, "REPLACE names %q, which * does not hold", r.Alias.Name)
+		}
+	}
+	return outs, nil
+}
+
+// groupKey is a GROUP BY item: a position or an output's alias names the output's
+// expression; a column of the table comes before an alias of the same name.
+func (b *sqlBinder) groupKey(g sql.Expr, outs []sqlOut, in *sqlScope) (sql.Expr, error) {
+	switch e := g.(type) {
+	case *sql.IntLit:
+		n, err := strconv.Atoi(e.Text)
+		if err != nil || n < 1 || n > len(outs) {
+			return nil, sql.Errorf(e.P, uerr.KindValue, "GROUP BY %s: the select list has %d items", e.Text, len(outs))
+		}
+		g = outs[n-1].expr
+	case *sql.ColumnRef:
+		if len(e.Parts) == 1 {
+			if _, err := b.resolve(e, in); err != nil {
+				for _, o := range outs {
+					if foldName(o.name) == foldName(e.Parts[0].Name) {
+						g = o.expr
+						break
+					}
+				}
+			}
+		}
+	}
+	if f := firstAggregate(g); f != nil {
+		return nil, sql.Errorf(f.P, uerr.KindValue, "an aggregate, %s, in GROUP BY", f.Name)
+	}
+	return g, nil
+}
+
+// canon is e's canonical text in sc: its columns resolved, so t.a and a are one.
+func (b *sqlBinder) canon(e sql.Expr, sc *sqlScope) string {
+	return sql.Format(e, func(ref *sql.ColumnRef) string {
+		c, err := b.resolve(ref, sc)
+		if err != nil {
+			return "\x00?" + sql.String(ref)
+		}
+		return "\x00" + c.field
+	})
+}
+
+// count is LIMIT's or OFFSET's value: a non-negative integer, a literal or a
+// parameter.
+func (b *sqlBinder) count(e sql.Expr, what string) (int, error) {
+	switch n := e.(type) {
+	case *sql.IntLit:
+		v, err := strconv.ParseInt(n.Text, 10, 64)
+		if err != nil || v > math.MaxInt32 {
+			return 0, sql.Errorf(n.P, uerr.KindValue, "%s %s is too large", what, n.Text)
+		}
+		return int(v), nil
+	case *sql.Param:
+		v, err := b.arg(n)
+		if err != nil {
+			return 0, err
+		}
+		switch x := v.(type) {
+		case int:
+			if x >= 0 {
+				return x, nil
+			}
+		case int64:
+			if x >= 0 && x <= math.MaxInt32 {
+				return int(x), nil
+			}
+		case int32:
+			if x >= 0 {
+				return int(x), nil
+			}
+		}
+		return 0, sql.Errorf(n.P, uerr.KindValue, "%s's argument is %v, not a non-negative int", what, v)
+	}
+	return 0, sql.Errorf(e.At(), uerr.KindUnsupported, "%s of an expression is not supported", what).
+		Hint("give a number, or a parameter")
+}
+
+// arg is the value of a parameter.
+func (b *sqlBinder) arg(p *sql.Param) (any, error) {
+	if p.Index >= len(b.args) {
+		return nil, sql.Errorf(p.P, uerr.KindValue, "the query's parameter $%d has no argument: %d are given", p.Index+1, len(b.args))
+	}
+	b.used[p.Index] = true
+	return b.args[p.Index], nil
+}
