@@ -73,6 +73,24 @@ On master after v0.9.1: v0.10's theme, SQL in DuckDB's dialect
   functions, `INTERSECT ALL`, `EXCEPT ALL` and `UNION BY NAME` are refused by name.
   h2o's gb8 and gb9 join the recorded corpus: all 37 bench queries now answer as
   DuckDB does.
+- **SQL checked against DuckDB by random queries** (580): `qcheck plain` writes
+  qcheck's random queries as plain DuckDB SQL and compares ursus's answers with
+  DuckDB's, names, types and values; CI runs it. What it found is fixed: `//` of
+  floats is DuckDB's `/` (null for a zero divisor), `%` of floats is fmod (NaN for a
+  zero divisor), `-2147483648` is a BIGINT, a CASE's integer literals take the type
+  of its other results, and `count(DISTINCT …)` no longer collects a group's rows.
+  Where ursus answers by its own rules, the scope's semantics table lists it: a
+  float cast to an integer, text parsed as a number or a date, -0 beside +0 as a
+  key.
+
+### Fixed
+
+- **Aggregates that keep rows measured their memory in quadratic time** (580).
+  `Implode`, `First`, `Last`, `Item`, `MinBy`, `MaxBy` and `Mode` measured every part
+  they had kept again on each batch, so a group-by over many small batches spent
+  time and allocations quadratic in their number: over 8,193 one-row batches, 4 GiB.
+  Each keeps its parts' size as they arrive now; the figure is the same. Found by
+  `qcheck plain`.
 
 ---
 

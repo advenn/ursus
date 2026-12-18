@@ -370,7 +370,8 @@ def cases() -> list[Case]:
     # type where it fits.
     q("literal_types", "SELECT id, -2147483648 AS a, -(-2147483648) AS b, 127 * -2147483648 AS c, "
       "CASE WHEN id > 3 THEN -108 ELSE CAST(NULL AS TINYINT) END AS e, "
-      "CASE WHEN id > 3 THEN i16 ELSE 7 END AS g, coalesce(CAST(NULL AS SMALLINT), 7) AS h FROM t ORDER BY id")
+      "CASE WHEN id > 3 THEN i16 ELSE 7 END AS g, coalesce(CAST(NULL AS SMALLINT), 7) AS h, "
+      "coalesce(-2147483648, i32) AS j FROM t ORDER BY id")
     q("casts", "SELECT id, CAST(i32 AS DOUBLE) AS a, CAST(id AS VARCHAR) AS b, i32::BIGINT AS c, "
       "TRY_CAST(s AS INTEGER) AS e, CAST('2020-01-01' AS DATE) AS g FROM t ORDER BY id")
     q("case", "SELECT id, CASE WHEN i32 > 0 THEN 'pos' WHEN i32 < 0 THEN 'neg' ELSE 'zero' END AS a, "
