@@ -41,7 +41,7 @@ documented differences, not fixed here.
 **`compare.CheckPlain` / `RunPlain`**: the SQL in an `SQLContext` over the case's
 records under the case's configuration, inside fuzzcheck.Run, and in DuckDB opened
 by `duck.OpenPlain` (the SQL oracle's settings, one thread, and DuckDB's expression
-rewriter off, below) over the
+and sum rewriters off, below) over the
 tables as they are (`LoadPlain`: a Date a DATE, no `__rid`). Names, types (each
 side's own: DuckDB's Arrow read by `compare.ArrowType`) and values must agree:
 noisy floats within `ast.BoundedAll`'s bounds (every float sum or mean, a
@@ -92,12 +92,15 @@ binder's, so every CI job holds it, not only the qcheck-duckdb job:
    coalesce's were already: `THEN -108 ELSE <TINYINT>` is a TINYINT
    (`literal_types`).
 6. **An overflow DuckDB rewrites away.** DuckDB's expression rewriter turned
-   `(i32a - (-9)) < 59` into `i32a < 50`, so the overflow ursus wraps raised nowhere
-   and the rows differed. Plain's connection turns the rewriter off
-   (`duck.PlainSettings`): DuckDB computes the SQL as written, and the overflow is
-   X-INT-WRAP's. Its other rules rewrite without changing a value.
+   `(i32a - (-9)) < 59` into `i32a < 50`, and its sum rewriter `sum(i32c +
+   (-31141))` into `sum(i32c) + (-31141) * count(i32c)` in HUGEINT, so the overflow
+   ursus wraps raised nowhere and the answers differed (the second by 2^32). Plain's
+   connection turns both off (`duck.PlainSettings`): DuckDB computes the SQL as
+   written, and the overflow is X-INT-WRAP's. Their other rules rewrite without
+   changing a value.
 
-The run before the last two: 20,209 cases in three minutes, 13,094 compared, 7,114
+The last run: 21,522 cases in three minutes, 14,007 compared, one finding, the
+sum rewriter's. The one before the literal fixes: 20,209 cases in three minutes, 13,094 compared, 7,114
 excluded (X-PARSE 2,784, P-SLICE-NEG 1,375, X-NAN-CMP 780, P-DATE-CAST 620, P-NOISY
 446, X-CAST-ROUND 391, X-INT-WRAP 321, P-DATE-LIT 195, X-TEXT 184, P-NUL-LIT 18);
 the noisy allowance fired 1,209 times, -0 against +0 502.

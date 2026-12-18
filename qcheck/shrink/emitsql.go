@@ -23,12 +23,13 @@ var SQLSettings = []string{
 }
 
 // PlainSettings are what package duck's OpenPlain sets (duck.PlainSettings): the
-// SQL oracle's one thread, the memory limit, and DuckDB's expression rewriter off.
+// SQL oracle's one thread, the memory limit, and DuckDB's expression and sum
+// rewriters off.
 // The same test holds the two alike.
 var PlainSettings = []string{
 	"SET threads TO 1",
 	"SET memory_limit TO '2GB'",
-	"SET disabled_optimizers TO 'expression_rewriter'",
+	"SET disabled_optimizers TO 'expression_rewriter,sum_rewriter'",
 }
 
 // EmitSQL is c as a DuckDB script: duck's settings, sqlgen's macros, each table
