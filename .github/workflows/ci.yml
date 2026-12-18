@@ -207,9 +207,10 @@ jobs:
     # rule against ursus, a smoke run and the comparator's teeth, the corpus's
     # DuckDB cases and the emitted SQL, then five minutes of `qcheck duck` from a
     # seed this run's number sets, printed first so a finding can be run again with
-    # `qcheck duck -seed <its seed> -cases 1`. With -shrink it shrinks each finding,
-    # at most three (step 514), and the shrunk cases, their Go tests and their SQL
-    # are uploaded as the qcheck-duckdb-findings artifact. Not a required check: the
+    # `qcheck duck -seed <its seed> -cases 1`, then three minutes of `qcheck plain`
+    # (step 580), ursus's SQL front end against DuckDB. With -shrink each shrinks its
+    # findings, at most three (step 514), and the shrunk cases, their Go tests and
+    # their SQL are uploaded as the qcheck-duckdb-findings artifact. Not a required check: the
     # maintainer decides that.
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -241,6 +242,12 @@ jobs:
       - run: go test -count=1 -tags "$TAGS" ./compare/ ./sqlgen/
       - name: qcheck duck for five minutes
         run: go run -tags "$TAGS" ./cmd/qcheck duck -seed ${{ github.run_number }}000000 -duration 5m -shrink -shrink-dir qcheck-findings
+      # Plain SQL (step 580): each core query written by package sqlplain as plain
+      # DuckDB SQL, answered by ursus's SQLContext and by DuckDB as the SQL oracle
+      # runs it; its findings are shrunk into the same artifact.
+      - name: qcheck plain for three minutes
+        if: success() || failure()
+        run: go run -tags "$TAGS" ./cmd/qcheck plain -seed ${{ github.run_number }}000000 -duration 3m -shrink -shrink-dir qcheck-findings
       - name: the shrunk findings
         if: failure()
         uses: actions/upload-artifact@v6

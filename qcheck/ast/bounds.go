@@ -28,29 +28,44 @@ const (
 // Step 513 compares a float aggregate against DuckDB by the same bounds.
 func Bounded(q *Query) (*Query, map[string]Bound) {
 	bounds := map[string]Bound{}
-	root := bound(q.Root, bounds)
+	root := (&bounder{bounds: bounds}).bound(q.Root)
 	return &Query{Root: root, Count: q.Count}, bounds
 }
 
-func bound(f Frame, bounds map[string]Bound) Frame {
+// BoundedAll is Bounded with every float Sum or Mean bounded, a group-by's with
+// MaintainOrder too: in SQL no group-by keeps an order, and two engines add a
+// group's values in orders of their own (step 580).
+func BoundedAll(q *Query) (*Query, map[string]Bound) {
+	bounds := map[string]Bound{}
+	root := (&bounder{bounds: bounds, all: true}).bound(q.Root)
+	return &Query{Root: root, Count: q.Count}, bounds
+}
+
+type bounder struct {
+	bounds map[string]Bound
+	all    bool // a MaintainOrder group-by's too
+}
+
+func (bd *bounder) bound(f Frame) Frame {
+	bounds := bd.bounds
 	switch f := f.(type) {
 	case *Scan:
 		return f
 	case *Filter:
-		return &Filter{In: bound(f.In, bounds), Pred: f.Pred}
+		return &Filter{In: bd.bound(f.In), Pred: f.Pred}
 	case *WithColumns:
-		return &WithColumns{In: bound(f.In, bounds), Cols: f.Cols}
+		return &WithColumns{In: bd.bound(f.In), Cols: f.Cols}
 	case *Sort:
-		return &Sort{In: bound(f.In, bounds), Keys: f.Keys}
+		return &Sort{In: bd.bound(f.In), Keys: f.Keys}
 	case *Head:
-		return &Head{In: bound(f.In, bounds), N: f.N}
+		return &Head{In: bd.bound(f.In), N: f.N}
 	case *Slice:
-		return &Slice{In: bound(f.In, bounds), Offset: f.Offset, Len: f.Len}
+		return &Slice{In: bd.bound(f.In), Offset: f.Offset, Len: f.Len}
 	case *Join:
-		return &Join{L: bound(f.L, bounds), R: bound(f.R, bounds), How: f.How, LeftOn: f.LeftOn,
+		return &Join{L: bd.bound(f.L), R: bd.bound(f.R), How: f.How, LeftOn: f.LeftOn,
 			RightOn: f.RightOn, MaintainOrder: f.MaintainOrder}
 	case *Select:
-		in := bound(f.In, bounds) // first: it names the bounds below it
+		in := bd.bound(f.In) // first: it names the bounds below it
 		cols := append([]Named(nil), f.Cols...)
 		for _, n := range f.Cols {
 			c, ok := n.E.(*Col)
@@ -65,11 +80,11 @@ func bound(f Frame, bounds map[string]Bound) Frame {
 		}
 		return &Select{In: in, Cols: cols}
 	case *GroupBy:
-		out := &GroupBy{In: bound(f.In, bounds), Keys: f.Keys, MaintainOrder: f.MaintainOrder}
+		out := &GroupBy{In: bd.bound(f.In), Keys: f.Keys, MaintainOrder: f.MaintainOrder}
 		out.Aggs = append([]Named(nil), f.Aggs...)
 		for _, n := range f.Aggs {
 			a := n.E.(*Agg)
-			if f.MaintainOrder || (a.Op != Sum && a.Op != Mean) || a.X == nil || a.X.Type() != model.Float64 {
+			if f.MaintainOrder && !bd.all || (a.Op != Sum && a.Op != Mean) || a.X == nil || a.X.Type() != model.Float64 {
 				continue
 			}
 			abs, err := NewUn(Abs, a.X)

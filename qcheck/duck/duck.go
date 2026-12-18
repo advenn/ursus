@@ -40,8 +40,24 @@ type DB struct {
 	views  int      // views registered, for fresh names
 }
 
+// PlainSettings are what OpenPlain sets: the SQL oracle's (the root's
+// bench/scripts/oracle/sqlcorpus.py), one thread and nothing else of DuckDB's
+// semantics, and the memory limit.
+var PlainSettings = []string{
+	"SET threads TO 1",
+	"SET memory_limit TO '2GB'",
+}
+
 // Open opens an in-memory DuckDB, applies Settings and creates sqlgen's macros.
 func Open() (*DB, error) {
+	return openWith(append(append([]string(nil), Settings...), sqlgen.Macros...))
+}
+
+// OpenPlain opens an in-memory DuckDB for plain SQL (package sqlplain, step 580):
+// DuckDB as the SQL oracle runs it, PlainSettings and no macros.
+func OpenPlain() (*DB, error) { return openWith(PlainSettings) }
+
+func openWith(settings []string) (*DB, error) {
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
 		return nil, err
@@ -62,7 +78,7 @@ func Open() (*DB, error) {
 		d.Close()
 		return nil, err
 	}
-	for _, s := range append(append([]string(nil), Settings...), sqlgen.Macros...) {
+	for _, s := range settings {
 		if err := d.Exec(ctx, s); err != nil {
 			d.Close()
 			return nil, fmt.Errorf("duck: %s: %w", s, err)
@@ -146,6 +162,25 @@ func (d *DB) Load(tables []*model.Table) error {
 		err := d.Register(t.Name, rec)
 		rec.Release()
 		if err != nil {
+			return fmt.Errorf("duck: registering %s: %w", t.Name, err)
+		}
+		d.tables = append(d.tables, t.Name)
+	}
+	return nil
+}
+
+// LoadPlain makes tables the database's as they are, replacing the last Load's:
+// no __rid, a Date a DATE (compare.PlainEngine).
+func (d *DB) LoadPlain(tables []*model.Table) error {
+	ctx := context.Background()
+	for _, name := range d.tables {
+		if err := d.Exec(ctx, "DROP TABLE IF EXISTS "+sqlgen.Quote(name)); err != nil {
+			return err
+		}
+	}
+	d.tables = d.tables[:0]
+	for _, t := range tables {
+		if err := d.Register(t.Name, t.Rec); err != nil {
 			return fmt.Errorf("duck: registering %s: %w", t.Name, err)
 		}
 		d.tables = append(d.tables, t.Name)

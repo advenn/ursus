@@ -188,6 +188,8 @@ func (k *checker) check(s *state) outcome {
 		return outcome{sig: cellSig(KindMismatch, v), detail: v.Diff}
 	case ModeDuck:
 		return k.duck(s, bq, bounds, info, tables, run, cellSig)
+	case ModePlain:
+		return k.plain(s, tables)
 	}
 	return outcome{invalid: "a case of mode " + k.mode}
 }
@@ -227,6 +229,46 @@ func (k *checker) duck(s *state, bq *ast.Query, bounds map[string]ast.Bound, inf
 		return outcome{}
 	}
 	return outcome{sig: cellSig(KindMismatch, v), detail: v.Diff}
+}
+
+// plain checks s as compare.CheckPlain does: its plain SQL in ursus under the
+// failing configuration and in DuckDB.
+func (k *checker) plain(s *state, tables map[string]*model.Table) outcome {
+	pe, ok := k.engine.(compare.PlainEngine)
+	if !ok || k.engine == nil {
+		return outcome{invalid: "a plain case needs DuckDB: qcheck built with -tags duckdb,duckdb_arrow"}
+	}
+	models, err := s.models()
+	if err != nil {
+		return outcome{invalid: err.Error()}
+	}
+	k.queries++
+	r := compare.CheckPlain(s.q, models, s.cfg, pe, k.lim, time.Minute)
+	switch {
+	case r.Excluded != "":
+		return outcome{invalid: "sqlplain excludes it: " + r.Excluded}
+	case r.Kind == "":
+		return outcome{}
+	case r.Kind == compare.KindGenerator:
+		return outcome{invalid: r.Detail}
+	case r.Kind == compare.KindFuzzcheck:
+		return outcome{sig: fuzzSignature(r.Detail), detail: r.Detail}
+	case r.Kind == compare.KindRefused:
+		return outcome{sig: Signature{Kind: KindRefusal, What: "ursus", Class: errKind(r.Ursus)}, detail: r.Detail}
+	case r.Kind == compare.KindSQL:
+		return outcome{sig: Signature{Kind: KindSQL, Class: class(r.Detail)}, detail: r.Detail}
+	case r.Kind == compare.KindSchema:
+		return outcome{sig: Signature{Kind: KindSchema, Class: class(r.Detail)}, detail: r.Detail}
+	}
+	sig := Signature{Kind: KindMismatch, What: r.Verdict.What}
+	if r.Verdict.What == compare.DiffCell {
+		bq, _ := ast.BoundedAll(s.q)
+		sig.Op = producer(bq.Root, r.Verdict.Column, tables)
+		if i := slices.Index(r.Want.Names, r.Verdict.Column); i >= 0 {
+			sig.Type = r.Want.Types[i].String()
+		}
+	}
+	return outcome{sig: sig, detail: r.Detail}
 }
 
 // engineAnswer is DuckDB's answer, as compare's runner reads it.

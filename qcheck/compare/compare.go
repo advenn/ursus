@@ -15,6 +15,15 @@ import (
 // cell within its bound, ursus on several threads.
 const FiredNoisy = "noisy"
 
+// FiredRel is plain SQL's allowance (step 580): a float cell that is not noisy
+// within Plan.Rel of the engine's, the last bits of an average of integers, which
+// DuckDB divides as a double and ursus exactly; FiredZero, -0 against +0, which a
+// min or a max of equal values may keep either of.
+const (
+	FiredRel  = "rel"
+	FiredZero = "zero"
+)
+
 // FiredDiscarded is the refusal allowance (step 542): ursus with the optimizer off
 // refused with ErrValue a value its optimized plan, which answered DuckDB's answer,
 // discarded first (caseRun.discarded).
@@ -28,6 +37,9 @@ type Plan struct {
 	// Threads is whether ursus ran on several threads: a noisy cell may then differ
 	// within its bound. Otherwise it compares exactly.
 	Threads bool
+	// Rel, when not 0, makes every float column without bounds loose: equal within
+	// Rel of the larger magnitude, -0 equal to +0 (plain SQL, step 580).
+	Rel float64
 	// Want and Got name the two answers in a Diff: "DuckDB" and "ursus" when empty.
 	// Step 514's shrinker compares ursus with itself, "reference" and "variant".
 	Want, Got string
@@ -106,6 +118,8 @@ func Compare(want, got *Answer, p Plan) Verdict {
 		switch {
 		case skip[name]:
 		case p.Bounds[name] != (ast.Bound{}):
+			loose = append(loose, j)
+		case p.Rel > 0 && want.Types[j] == model.Float64:
 			loose = append(loose, j)
 		default:
 			exact = append(exact, j)
@@ -199,6 +213,9 @@ func (p Plan) within(want, got *Answer, wr, gr, j int) (ok bool, fired string) {
 	}
 	fw, fg := Float(w), Float(g)
 	name := want.Names[j]
+	if p.Bounds[name] == (ast.Bound{}) {
+		return p.rel(fw, fg)
+	}
 	if !p.Threads {
 		return false, ""
 	}
@@ -232,6 +249,19 @@ func (p Plan) within(want, got *Answer, wr, gr, j int) (ok bool, fired string) {
 	}
 	if math.Abs(fw-fg) <= tol {
 		return true, FiredNoisy
+	}
+	return false, ""
+}
+
+// rel is whether two floats of a column without bounds agree under Plan.Rel.
+func (p Plan) rel(fw, fg float64) (ok bool, fired string) {
+	switch {
+	case p.Rel <= 0, math.IsNaN(fw), math.IsNaN(fg), math.IsInf(fw, 0), math.IsInf(fg, 0):
+		return false, ""
+	case fw == fg:
+		return true, FiredZero
+	case math.Abs(fw-fg) <= p.Rel*math.Max(math.Abs(fw), math.Abs(fg)):
+		return true, FiredRel
 	}
 	return false, ""
 }

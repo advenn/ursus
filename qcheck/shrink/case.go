@@ -26,8 +26,9 @@ const Format = 1
 
 // A case's source: the finder that found it.
 const (
-	SourceSelf = "self" // the self check (package self)
-	SourceDuck = "duck" // DuckDB (package compare)
+	SourceSelf  = "self"  // the self check (package self)
+	SourceDuck  = "duck"  // DuckDB (package compare)
+	SourcePlain = "plain" // plain SQL in ursus's SQLContext and DuckDB (compare.RunPlain, step 580)
 )
 
 // A case's mode: how it is run to see whether it fails.
@@ -46,6 +47,10 @@ const (
 	// ModeDuck runs sqlgen's SQL in DuckDB and the query in ursus under the failing
 	// configuration, whose answers must agree, as package compare does.
 	ModeDuck = "duck"
+	// ModePlain runs sqlplain's SQL in ursus's SQLContext under the failing
+	// configuration and in DuckDB, whose answers must agree, as compare.CheckPlain
+	// does.
+	ModePlain = "plain"
 )
 
 // genMaxRows is the bound gen.NewCase draws each table's rows under.
@@ -54,7 +59,7 @@ const genMaxRows = 8193
 // Case is a finding as data: its tables, its query, the configurations it runs
 // under and how it fails. A case's JSON is its file in qcheck/testdata/corpus.
 type Case struct {
-	Source string // SourceSelf or SourceDuck
+	Source string // SourceSelf, SourceDuck or SourcePlain
 	Mode   string // how it runs: ModeDifferential and the rest
 	Seed   uint64 // the seed of the generated case it came from
 	// Open marks a known open finding: the step that fixes it, and what it is. A
@@ -352,6 +357,16 @@ func FromDuck(f compare.Finding) (*Case, error) {
 		return fromSeed(SourceDuck, f.Seed, ModeRun, ref, f.Config, f.Core), nil
 	case compare.KindSchema:
 		return fromSeed(SourceDuck, f.Seed, ModeSchema, ref, ref, f.Core), nil
+	}
+	return nil, fmt.Errorf("a %s finding is not a case to shrink", f.Kind)
+}
+
+// FromPlain is the case of a plain SQL finding (compare.RunPlain): every kind runs
+// as compare.CheckPlain checks it, a fuzzcheck failure inside its ursus run too.
+func FromPlain(f compare.Finding) (*Case, error) {
+	switch f.Kind {
+	case compare.KindMismatch, compare.KindRefused, compare.KindSQL, compare.KindSchema, compare.KindFuzzcheck:
+		return fromSeed(SourcePlain, f.Seed, ModePlain, model.Reference(), f.Config, true), nil
 	}
 	return nil, fmt.Errorf("a %s finding is not a case to shrink", f.Kind)
 }
