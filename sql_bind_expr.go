@@ -546,6 +546,15 @@ func intLiteral(p sql.Pos, text string, neg bool, hint *dtype.DataType) (Expr, e
 		}
 		return Lit(text).Cast(dtype.Int128), nil
 	}
+	// A literal whose digits do not fit an INTEGER is DuckDB's BIGINT constant, not
+	// an integer literal that takes the type it meets (step 580): -2147483648
+	// beside an INTEGER is a BIGINT.
+	if hint != nil && (v <= math.MinInt32 || v > math.MaxInt32) {
+		switch hint.ID() {
+		case dtype.TypeInt8, dtype.TypeInt16, dtype.TypeInt32, dtype.TypeUint8, dtype.TypeUint16, dtype.TypeUint32:
+			hint = nil
+		}
+	}
 	if hint != nil {
 		switch hint.ID() {
 		case dtype.TypeInt8:

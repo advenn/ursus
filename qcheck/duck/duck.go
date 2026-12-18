@@ -42,10 +42,14 @@ type DB struct {
 
 // PlainSettings are what OpenPlain sets: the SQL oracle's (the root's
 // bench/scripts/oracle/sqlcorpus.py), one thread and nothing else of DuckDB's
-// semantics, and the memory limit.
+// semantics; the memory limit; and DuckDB's expression rewriter off, which moves
+// a constant across a comparison (x - 9 < 59 to x < 50), so that an overflow ursus
+// wraps (X-INT-WRAP) raised nowhere and the two answers differed: off, DuckDB
+// computes the SQL as written and raises it.
 var PlainSettings = []string{
 	"SET threads TO 1",
 	"SET memory_limit TO '2GB'",
+	"SET disabled_optimizers TO 'expression_rewriter'",
 }
 
 // Open opens an in-memory DuckDB, applies Settings and creates sqlgen's macros.
