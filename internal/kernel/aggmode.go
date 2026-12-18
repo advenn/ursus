@@ -69,7 +69,10 @@ type modeAcc struct {
 	ints *IntKeyTable
 	keys KeyTable
 	vals []*data.Column // each number's first value, in number order
-	nv   int            // values numbered
+	// valBytes is the sum of vals' NBytes, kept as each part arrives (step 580):
+	// measured again on every batch, it was quadratic in the batches.
+	valBytes int64
+	nv       int // values numbered
 
 	gid  []int32  // a row's group, every row held in order
 	vid  []int32  // its value's number
@@ -169,6 +172,7 @@ func (a *modeAcc) number(col *data.Column) error {
 		return err
 	}
 	a.vals = append(a.vals, part)
+	a.valBytes += part.NBytes()
 	return nil
 }
 
@@ -313,6 +317,7 @@ func (a *modeAcc) Merge(other Accumulator, remap []int32) error {
 		return err
 	}
 	a.vals = append(a.vals, part)
+	a.valBytes += part.NBytes()
 	return nil
 }
 
@@ -484,7 +489,7 @@ func compareInt64(x, y int64) int {
 
 func (a *modeAcc) NBytes() int64 {
 	b := a.keys.NBytes() + int64(cap(a.gid)+cap(a.vid))*4 + int64(cap(a.bits)+cap(a.scratch))*8 +
-		colBytes(a.vals)
+		int64(cap(a.vals))*8 + a.valBytes // colBytes(a.vals), kept as they came
 	if a.ints != nil {
 		b += a.ints.NBytes()
 	}

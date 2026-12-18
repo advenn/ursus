@@ -359,6 +359,9 @@ def cases() -> list[Case]:
 
     # Arithmetic and functions.
     q("division", "SELECT id, i32 / 4 AS a, i32 // 4 AS b, i32 % 4 AS c, f / 2 AS d FROM t ORDER BY id")
+    # Step 580's random SQL: // of floats is DuckDB's /, a zero divisor among them.
+    q("division_float", "SELECT id, f // 3.0 AS a, f // CAST(i32 AS DOUBLE) AS b, CAST(i32 AS DOUBLE) // 4 AS c, "
+      "f / CAST(i32 AS DOUBLE) AS e FROM t ORDER BY id")
     q("casts", "SELECT id, CAST(i32 AS DOUBLE) AS a, CAST(id AS VARCHAR) AS b, i32::BIGINT AS c, "
       "TRY_CAST(s AS INTEGER) AS e, CAST('2020-01-01' AS DATE) AS g FROM t ORDER BY id")
     q("case", "SELECT id, CASE WHEN i32 > 0 THEN 'pos' WHEN i32 < 0 THEN 'neg' ELSE 'zero' END AS a, "

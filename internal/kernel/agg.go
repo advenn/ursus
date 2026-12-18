@@ -416,5 +416,6 @@ func (a *meanAcc) NBytes() int64 {
 }
 
 func (a *positionAcc) NBytes() int64 {
-	return colBytes(a.parts) + int64(cap(a.at))*4 + int64(cap(a.seen))*4
+	// colBytes(a.parts), kept as the parts came (aggrows.go).
+	return int64(cap(a.parts))*8 + a.partBytes + int64(cap(a.at))*4 + int64(cap(a.seen))*4
 }

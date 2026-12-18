@@ -358,6 +358,10 @@ func (b *sqlBinder) binary(n *sql.Binary, sc *sqlScope) (Expr, error) {
 	case "/":
 		return x.Div(y), nil
 	case "//":
+		// DuckDB's // divides integers and truncates; of floats it is / (step 580).
+		if dt, err := typeOf(x.TruncDiv(y), sc, n); err == nil && dt.IsFloat() {
+			return x.Div(y), nil
+		}
 		return x.TruncDiv(y), nil
 	case "%":
 		// DuckDB's remainder takes the dividend's sign, as C's does.
@@ -747,7 +751,10 @@ func (b *sqlBinder) aggregate(f *sql.Func, in *sqlScope) (Expr, error) {
 	if f.Distinct {
 		switch f.Name {
 		case "count":
-			return x.DropNulls().NUnique().Cast(dtype.Int64), nil
+			// NUnique skips nulls, as count(DISTINCT …) does. Dropping them first
+			// changed the input's length, which sent the aggregate through implode's
+			// rows (step 580).
+			return x.NUnique().Cast(dtype.Int64), nil
 		case "min", "max":
 		case "sum", "avg", "mean":
 			x = x.Unique()
