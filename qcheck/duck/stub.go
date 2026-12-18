@@ -26,6 +26,12 @@ type DB struct{}
 // Open reports that this binary was built without DuckDB.
 func Open() (*DB, error) { return nil, ErrUnsupported }
 
+// OpenPlain reports that this binary was built without DuckDB.
+func OpenPlain() (*DB, error) { return nil, ErrUnsupported }
+
+// LoadPlain reports ErrUnsupported.
+func (d *DB) LoadPlain(tables []*model.Table) error { return ErrUnsupported }
+
 // Close does nothing.
 func (d *DB) Close() error { return nil }
 

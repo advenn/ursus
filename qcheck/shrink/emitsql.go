@@ -9,6 +9,7 @@ import (
 	"github.com/advenn/ursus/qcheck/ast"
 	"github.com/advenn/ursus/qcheck/model"
 	"github.com/advenn/ursus/qcheck/sqlgen"
+	"github.com/advenn/ursus/qcheck/sqlplain"
 )
 
 // SQLSettings are what package duck sets before anything else (duck.Settings):
@@ -19,6 +20,16 @@ var SQLSettings = []string{
 	"SET ieee_floating_point_ops TO true",
 	"SET preserve_insertion_order TO true",
 	"SET memory_limit TO '2GB'",
+}
+
+// PlainSettings are what package duck's OpenPlain sets (duck.PlainSettings): the
+// SQL oracle's one thread, the memory limit, and DuckDB's expression and sum
+// rewriters off.
+// The same test holds the two alike.
+var PlainSettings = []string{
+	"SET threads TO 1",
+	"SET memory_limit TO '2GB'",
+	"SET disabled_optimizers TO 'expression_rewriter,sum_rewriter'",
 }
 
 // EmitSQL is c as a DuckDB script: duck's settings, sqlgen's macros, each table
@@ -69,6 +80,58 @@ func EmitSQL(c *Case) (string, error) {
 	}
 	b.WriteString("\n-- The query (sqlgen.Translate of the bounded tree).\n")
 	b.WriteString(strings.TrimRight(sq.Text, "; \n") + ";\n")
+	return b.String(), nil
+}
+
+// EmitPlainSQL is a plain SQL case (step 580) as a DuckDB script: its tables
+// created and filled as they are, a Date a DATE, and sqlplain's query, which
+// ursus's SQLContext answers differently.
+func EmitPlainSQL(c *Case) (string, error) {
+	tables, err := c.TableMap()
+	if err != nil {
+		return "", err
+	}
+	bq, _ := ast.BoundedAll(c.Query)
+	sq, err := sqlplain.Emit(bq, tables)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "-- qcheck plain's case of seed %d, shrunk by qcheck shrink (step 580).\n", c.Seed)
+	fmt.Fprintf(&b, "-- It failed as %v; ursus ran under %v.\n", c.Signature, c.Config)
+	b.WriteString("\n-- duck.PlainSettings\n")
+	for _, s := range PlainSettings {
+		b.WriteString(s + ";\n")
+	}
+	for _, t := range c.Tables {
+		held, err := t.Held()
+		if err != nil {
+			return "", err
+		}
+		var cols []string
+		for _, col := range held.Cols {
+			typ, ok := sqlplain.Type(col.Type)
+			if !ok {
+				return "", fmt.Errorf("a %s column", col.Type)
+			}
+			cols = append(cols, sqlplain.Quote(col.Name)+" "+typ)
+		}
+		fmt.Fprintf(&b, "\nCREATE OR REPLACE TABLE %s (%s);\n", sqlplain.Quote(held.Name), strings.Join(cols, ", "))
+		for r := range held.Rows {
+			var vals []string
+			for _, col := range held.Cols {
+				v := col.Values[r]
+				if col.Type == model.Date && !v.Null {
+					vals = append(vals, "DATE '1970-01-01' + "+strconv.FormatInt(v.I, 10))
+					continue
+				}
+				vals = append(vals, sqlValue(col.Type, v))
+			}
+			fmt.Fprintf(&b, "INSERT INTO %s VALUES (%s);\n", sqlplain.Quote(held.Name), strings.Join(vals, ", "))
+		}
+	}
+	b.WriteString("\n-- The query (sqlplain.Emit of the bounded tree).\n")
+	b.WriteString(sq.Text + ";\n")
 	return b.String(), nil
 }
 

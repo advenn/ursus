@@ -115,6 +115,15 @@ func WriteArtifacts(dir string, c *Case, detail string) (paths, notes []string, 
 		paths = append(paths, path)
 		return nil
 	}
+	if c.Source == SourcePlain {
+		// The SQL is the reproduction: the Go test and the Polars snippet are the
+		// tree's, which the plain SQL only borrows its shape from.
+		src, err := EmitPlainSQL(c)
+		if err != nil {
+			return paths, append(notes, "no SQL: "+err.Error()), nil
+		}
+		return paths, notes, write(name+".sql", src)
+	}
 	if src, err := EmitGo(c, detail); err != nil {
 		notes = append(notes, "no Go test: "+err.Error())
 	} else if err := write(name+"_test.go", src); err != nil {

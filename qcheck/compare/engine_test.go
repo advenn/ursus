@@ -114,10 +114,22 @@ func duckType(t model.Type) arrow.DataType {
 }
 
 // toArrow is a's cells as one record of DuckDB's types.
-func toArrow(a *Answer) (*arrow.Schema, []arrow.RecordBatch, error) {
+func toArrow(a *Answer) (*arrow.Schema, []arrow.RecordBatch, error) { return toArrowAs(a, duckType) }
+
+// plainType is the Arrow type DuckDB exports a column of plain SQL as (step 580):
+// duckType's, but a Date, which plain SQL holds as a DATE, as a Date32.
+func plainType(t model.Type) arrow.DataType {
+	if t == model.Date {
+		return arrow.FixedWidthTypes.Date32
+	}
+	return duckType(t)
+}
+
+// toArrowAs is a as Arrow, each column of the type typ gives its model type.
+func toArrowAs(a *Answer, typ func(model.Type) arrow.DataType) (*arrow.Schema, []arrow.RecordBatch, error) {
 	fields := make([]arrow.Field, len(a.Names))
 	for j := range a.Names {
-		fields[j] = arrow.Field{Name: a.Names[j], Type: duckType(a.Types[j]), Nullable: true}
+		fields[j] = arrow.Field{Name: a.Names[j], Type: typ(a.Types[j]), Nullable: true}
 	}
 	schema := arrow.NewSchema(fields, nil)
 	b := array.NewRecordBuilder(memory.NewGoAllocator(), schema)
@@ -150,6 +162,10 @@ func toArrow(a *Answer) (*arrow.Schema, []arrow.RecordBatch, error) {
 				var x int64
 				x, err = strconv.ParseInt(v, 10, 64)
 				fb.Append(x)
+			case *array.Date32Builder:
+				var x int64
+				x, err = strconv.ParseInt(v, 10, 32)
+				fb.Append(arrow.Date32(x))
 			case *array.Uint8Builder:
 				var x uint64
 				x, err = strconv.ParseUint(v, 10, 8)

@@ -37,10 +37,13 @@ type positionAcc struct {
 	last bool
 
 	parts []*data.Column // the rows gathered, a part a batch, in order
-	at    []int32        // per group: its row in the concatenation of parts, or NullIndex
-	base  int32          // rows in parts, which is where the next part starts
-	live  int            // groups with a row
-	dead  int            // rows in parts no group points at (Last only)
+	// partBytes is the sum of the parts' NBytes, kept as parts come and go, as
+	// implodeAcc's is (step 580): measured again on every batch, it was quadratic.
+	partBytes int64
+	at        []int32 // per group: its row in the concatenation of parts, or NullIndex
+	base      int32   // rows in parts, which is where the next part starts
+	live      int     // groups with a row
+	dead      int     // rows in parts no group points at (Last only)
 
 	// seen[g] is the number of the batch that last picked group g, so a batch picks
 	// a group once; batch counts the batches.
@@ -87,6 +90,7 @@ func (a *positionAcc) place(col *data.Column, pick, who []int32) error {
 		return err
 	}
 	a.parts = append(a.parts, part)
+	a.partBytes += part.NBytes()
 	for j, g := range who {
 		if a.at[g] == NullIndex {
 			a.live++
@@ -120,6 +124,7 @@ func (a *positionAcc) compact() error {
 		return err
 	}
 	a.parts, a.base, a.dead = []*data.Column{part}, int32(len(sel)), 0
+	a.partBytes = part.NBytes()
 	return nil
 }
 
@@ -164,6 +169,7 @@ func (a *positionAcc) Merge(other Accumulator, remap []int32) error {
 func (a *positionAcc) adopt(o *positionAcc) int32 {
 	shift := a.base
 	a.parts = append(a.parts, o.parts...)
+	a.partBytes += o.partBytes
 	a.base += o.base
 	a.dead += o.dead
 	return shift
@@ -225,6 +231,11 @@ type implodeAcc struct {
 	parts []*data.Column // one per BATCH
 	rows  [][]int32      // per group: indices into the concatenation of parts
 	base  int32          // rows retained so far, which is where the next batch starts
+	// partBytes is the sum of the parts' NBytes, kept as each part arrives: parts
+	// are never changed once kept, and measuring them all again on every batch made
+	// the accounting quadratic in the batches, a set of buffers built for every part
+	// each time (step 580: 4 GiB allocated over 8,193 one-row batches).
+	partBytes int64
 }
 
 func (a *implodeAcc) Reserve(n int) { a.rows = Extend(a.rows, n, nil) }
@@ -240,6 +251,7 @@ func (a *implodeAcc) Reserve(n int) { a.rows = Extend(a.rows, n, nil) }
 // "Null ELEMENTS are a third thing again: they occupy a slot, so len counts them."
 func (a *implodeAcc) AddBatch(groups []int32, col *data.Column) error {
 	a.parts = append(a.parts, col)
+	a.partBytes += col.NBytes()
 	for i, g := range groups {
 		a.rows[g] = append(a.rows[g], a.base+int32(i))
 	}
@@ -266,6 +278,7 @@ func (a *implodeAcc) Merge(other Accumulator, remap []int32) error {
 	}
 	shift := a.base
 	a.parts = append(a.parts, o.parts...)
+	a.partBytes += o.partBytes
 	a.base += o.base
 
 	a.Reserve(mergeCap(remap, len(o.rows)))
@@ -330,5 +343,5 @@ func (a *implodeAcc) NBytes() int64 {
 	for _, r := range a.rows {
 		n += int64(cap(r)) * 4
 	}
-	return n + colBytes(a.parts)
+	return n + int64(cap(a.parts))*8 + a.partBytes // colBytes(a.parts), kept as they came
 }

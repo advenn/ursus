@@ -8,6 +8,7 @@ import (
 
 	"github.com/advenn/ursus/qcheck/ast"
 	"github.com/advenn/ursus/qcheck/sqlgen"
+	"github.com/advenn/ursus/qcheck/sqlplain"
 )
 
 // The anti-vacuity thresholds, the self check's: an operation seen MinSeen times
@@ -41,6 +42,8 @@ type Report struct {
 	Ops         map[string]*OpStats
 	Findings    []Finding
 	Elapsed     time.Duration
+	// Plain is a run of plain SQL (RunPlain): its rules are sqlplain's.
+	Plain bool
 }
 
 func newReport() *Report {
@@ -116,8 +119,16 @@ func (r *Report) Failed() bool { return len(r.Findings) > 0 }
 // Summary is the run's counts, without its findings.
 func (r *Report) Summary() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "qcheck duck: %d cases, %d compared, %d excluded, in %v; %d finding(s)\n",
-		r.Cases, r.Compared, sum(r.Excluded), r.Elapsed.Round(time.Millisecond), len(r.Findings))
+	head, ids := "qcheck duck", sqlgenIDs()
+	if r.Plain {
+		head = "qcheck plain"
+		ids = nil
+		for _, rule := range sqlplain.Rules {
+			ids = append(ids, rule.ID)
+		}
+	}
+	fmt.Fprintf(&b, "%s: %d cases, %d compared, %d excluded, in %v; %d finding(s)\n",
+		head, r.Cases, r.Compared, sum(r.Excluded), r.Elapsed.Round(time.Millisecond), len(r.Findings))
 	if r.BothRefused > 0 {
 		fmt.Fprintf(&b, "both refused: %d (ursus with ErrValue, DuckDB with an error)\n", r.BothRefused)
 	}
@@ -126,8 +137,8 @@ func (r *Report) Summary() string {
 	}
 	fmt.Fprintf(&b, "allowances fired: %v\n", r.Allowed)
 	b.WriteString("rules fired:")
-	for _, rule := range sqlgen.Rules {
-		fmt.Fprintf(&b, " %s %d;", rule.ID, r.Fired[rule.ID])
+	for _, id := range ids {
+		fmt.Fprintf(&b, " %s %d;", id, r.Fired[id])
 	}
 	b.WriteString("\n")
 	fmt.Fprintf(&b, "%-12s %6s %10s %10s %8s %10s\n", "op", "nodes", "fed rows", "ans rows", "queries", "with rows")
@@ -136,6 +147,14 @@ func (r *Report) Summary() string {
 		fmt.Fprintf(&b, "%-12s %6d %10d %10d %8d %10d\n", name, s.Seen, s.FedRows, s.AnsRows, s.Queries, s.QueryRows)
 	}
 	return b.String()
+}
+
+func sqlgenIDs() []string {
+	var ids []string
+	for _, rule := range sqlgen.Rules {
+		ids = append(ids, rule.ID)
+	}
+	return ids
 }
 
 func sum(m map[string]int) int {

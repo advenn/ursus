@@ -129,9 +129,30 @@ func isLiteral(e sql.Expr) bool {
 	case *sql.IntLit, *sql.NumLit, *sql.StringLit, *sql.NullLit, *sql.Param:
 		return true
 	case *sql.Unary:
-		return n.Op == "-" && isNumberLit(n.X)
+		_, _, ok := negatedNumber(n)
+		return ok
 	}
 	return false
+}
+
+// negatedNumber is e, one or more minus signs before a number, as that number and
+// whether the signs negate it: DuckDB's parser folds them into one literal, so
+// -(-32768) is the literal 32768 (step 580).
+func negatedNumber(e sql.Expr) (lit sql.Expr, neg, ok bool) {
+	for {
+		u, isUnary := e.(*sql.Unary)
+		if !isUnary {
+			return e, neg, isNumberLit(e) && neg
+		}
+		if u.Op != "-" {
+			return nil, false, false
+		}
+		neg = !neg
+		e = u.X
+		if isNumberLit(e) {
+			return e, neg, true
+		}
+	}
 }
 
 func isNumberLit(e sql.Expr) bool {
@@ -208,7 +229,7 @@ func (b *sqlBinder) expr(e sql.Expr, sc *sqlScope) (Expr, error) {
 	case *sql.IntLit, *sql.NumLit, *sql.StringLit, *sql.NullLit, *sql.BoolLit, *sql.TypedLit, *sql.Param:
 		return b.literal(e, nil)
 	case *sql.Unary:
-		if n.Op == "-" && isNumberLit(n.X) {
+		if isLiteral(n) {
 			return b.literal(e, nil)
 		}
 		x, err := b.expr(n.X, sc)
@@ -358,9 +379,23 @@ func (b *sqlBinder) binary(n *sql.Binary, sc *sqlScope) (Expr, error) {
 	case "/":
 		return x.Div(y), nil
 	case "//":
+		// DuckDB's // divides integers and truncates; of floats it is /, but null for
+		// a zero divisor, where / is an infinity (step 580, the corpus's
+		// division_float).
+		if dt, err := typeOf(x.TruncDiv(y), sc, n); err == nil && dt.IsFloat() {
+			return When(y.Eq(Lit(0.0))).Then(Null(dt)).Otherwise(x.Div(y)), nil
+		}
 		return x.TruncDiv(y), nil
 	case "%":
-		// DuckDB's remainder takes the dividend's sign, as C's does.
+		// DuckDB's remainder takes the dividend's sign, as C's does. Of floats it is
+		// fmod, exact, NaN for a zero divisor where // is null (step 580, the
+		// corpus's remainder_float): |x| mod |y| under ursus's floored Mod is
+		// math.Mod's, both signs positive, then given x's sign.
+		if dt, err := typeOf(x.TruncDiv(y), sc, n); err == nil && dt.IsFloat() {
+			xf, yf := x.Cast(dt), y.Cast(dt)
+			r := xf.Abs().Mod(yf.Abs())
+			return When(xf.Lt(Lit(0.0))).Then(r.Neg()).Otherwise(r), nil
+		}
 		return x.Sub(x.TruncDiv(y).Mul(y)), nil
 	case "^":
 		return x.Pow(y), nil
@@ -430,6 +465,20 @@ func (b *sqlBinder) text(x Expr, sc *sqlScope) Expr {
 }
 
 func (b *sqlBinder) caseExpr(n *sql.Case, sc *sqlScope) (Expr, error) {
+	// The results are bound as a list, a literal among them typed by the others,
+	// as DuckDB types an integer literal beside a TINYINT branch a TINYINT (step
+	// 580).
+	results := make([]sql.Expr, 0, len(n.Whens)+1)
+	for _, arm := range n.Whens {
+		results = append(results, arm.Then)
+	}
+	if n.Else != nil {
+		results = append(results, n.Else)
+	}
+	vals, err := b.list(results, sc)
+	if err != nil {
+		return Expr{}, err
+	}
 	var w WhenBuilder
 	var t ThenBuilder
 	for i, arm := range n.Whens {
@@ -441,10 +490,7 @@ func (b *sqlBinder) caseExpr(n *sql.Case, sc *sqlScope) (Expr, error) {
 		if err != nil {
 			return Expr{}, err
 		}
-		v, err := b.expr(arm.Then, sc)
-		if err != nil {
-			return Expr{}, err
-		}
+		v := vals[i]
 		if i == 0 {
 			w = When(c)
 		} else {
@@ -455,11 +501,7 @@ func (b *sqlBinder) caseExpr(n *sql.Case, sc *sqlScope) (Expr, error) {
 	if n.Else == nil {
 		return t.Otherwise(Null(dtype.Null)), nil
 	}
-	v, err := b.expr(n.Else, sc)
-	if err != nil {
-		return Expr{}, err
-	}
-	return t.Otherwise(v), nil
+	return t.Otherwise(vals[len(n.Whens)]), nil
 }
 
 // literal binds a literal or a parameter, typed by hint where its own type leaves a
@@ -472,11 +514,12 @@ func (b *sqlBinder) literal(e sql.Expr, hint *dtype.DataType) (Expr, error) {
 	case *sql.NumLit:
 		return numLiteral(n.P, n.Text, false)
 	case *sql.Unary:
-		switch x := n.X.(type) {
+		lit, neg, _ := negatedNumber(n)
+		switch x := lit.(type) {
 		case *sql.IntLit:
-			return intLiteral(n.P, x.Text, true, hint)
+			return intLiteral(n.P, x.Text, neg, hint)
 		case *sql.NumLit:
-			return numLiteral(n.P, x.Text, true)
+			return numLiteral(n.P, x.Text, neg)
 		}
 	case *sql.StringLit:
 		if hint != nil {
@@ -559,7 +602,9 @@ func intLiteral(p sql.Pos, text string, neg bool, hint *dtype.DataType) (Expr, e
 			}
 		}
 	}
-	if v >= math.MinInt32 && v <= math.MaxInt32 {
+	// DuckDB's INTEGER where the digits fit one before the sign: its parser
+	// negates the BIGINT 2147483648, so -2147483648 is a BIGINT (step 580).
+	if v > math.MinInt32 && v <= math.MaxInt32 {
 		return Lit(int32(v)), nil
 	}
 	return Lit(v), nil
@@ -747,7 +792,10 @@ func (b *sqlBinder) aggregate(f *sql.Func, in *sqlScope) (Expr, error) {
 	if f.Distinct {
 		switch f.Name {
 		case "count":
-			return x.DropNulls().NUnique().Cast(dtype.Int64), nil
+			// NUnique skips nulls, as count(DISTINCT …) does. Dropping them first
+			// changed the input's length, which sent the aggregate through implode's
+			// rows (step 580).
+			return x.NUnique().Cast(dtype.Int64), nil
 		case "min", "max":
 		case "sum", "avg", "mean":
 			x = x.Unique()
