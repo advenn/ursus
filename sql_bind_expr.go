@@ -366,7 +366,15 @@ func (b *sqlBinder) binary(n *sql.Binary, sc *sqlScope) (Expr, error) {
 		}
 		return x.TruncDiv(y), nil
 	case "%":
-		// DuckDB's remainder takes the dividend's sign, as C's does.
+		// DuckDB's remainder takes the dividend's sign, as C's does. Of floats it is
+		// fmod, exact, and null for a zero divisor as // is (step 580): |x| mod |y|
+		// under ursus's floored Mod is math.Mod's, both signs positive, then given
+		// x's sign.
+		if dt, err := typeOf(x.TruncDiv(y), sc, n); err == nil && dt.IsFloat() {
+			xf, yf := x.Cast(dt), y.Cast(dt)
+			r := xf.Abs().Mod(yf.Abs())
+			return When(yf.Eq(Lit(0.0))).Then(Null(dt)).When(xf.Lt(Lit(0.0))).Then(r.Neg()).Otherwise(r), nil
+		}
 		return x.Sub(x.TruncDiv(y).Mul(y)), nil
 	case "^":
 		return x.Pow(y), nil
@@ -436,6 +444,20 @@ func (b *sqlBinder) text(x Expr, sc *sqlScope) Expr {
 }
 
 func (b *sqlBinder) caseExpr(n *sql.Case, sc *sqlScope) (Expr, error) {
+	// The results are bound as a list, a literal among them typed by the others,
+	// as DuckDB types an integer literal beside a TINYINT branch a TINYINT (step
+	// 580).
+	results := make([]sql.Expr, 0, len(n.Whens)+1)
+	for _, arm := range n.Whens {
+		results = append(results, arm.Then)
+	}
+	if n.Else != nil {
+		results = append(results, n.Else)
+	}
+	vals, err := b.list(results, sc)
+	if err != nil {
+		return Expr{}, err
+	}
 	var w WhenBuilder
 	var t ThenBuilder
 	for i, arm := range n.Whens {
@@ -447,10 +469,7 @@ func (b *sqlBinder) caseExpr(n *sql.Case, sc *sqlScope) (Expr, error) {
 		if err != nil {
 			return Expr{}, err
 		}
-		v, err := b.expr(arm.Then, sc)
-		if err != nil {
-			return Expr{}, err
-		}
+		v := vals[i]
 		if i == 0 {
 			w = When(c)
 		} else {
@@ -461,11 +480,7 @@ func (b *sqlBinder) caseExpr(n *sql.Case, sc *sqlScope) (Expr, error) {
 	if n.Else == nil {
 		return t.Otherwise(Null(dtype.Null)), nil
 	}
-	v, err := b.expr(n.Else, sc)
-	if err != nil {
-		return Expr{}, err
-	}
-	return t.Otherwise(v), nil
+	return t.Otherwise(vals[len(n.Whens)]), nil
 }
 
 // literal binds a literal or a parameter, typed by hint where its own type leaves a
@@ -565,7 +580,9 @@ func intLiteral(p sql.Pos, text string, neg bool, hint *dtype.DataType) (Expr, e
 			}
 		}
 	}
-	if v >= math.MinInt32 && v <= math.MaxInt32 {
+	// DuckDB's INTEGER where the digits fit one before the sign: its parser
+	// negates the BIGINT 2147483648, so -2147483648 is a BIGINT (step 580).
+	if v > math.MinInt32 && v <= math.MaxInt32 {
 		return Lit(int32(v)), nil
 	}
 	return Lit(v), nil

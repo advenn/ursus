@@ -362,6 +362,15 @@ def cases() -> list[Case]:
     # Step 580's random SQL: // of floats is DuckDB's /, a zero divisor among them.
     q("division_float", "SELECT id, f // 3.0 AS a, f // CAST(i32 AS DOUBLE) AS b, CAST(i32 AS DOUBLE) // 4 AS c, "
       "f / CAST(i32 AS DOUBLE) AS e FROM t ORDER BY id")
+    # % of floats is fmod, the dividend's sign, a zero divisor among the inputs.
+    q("remainder_float", "SELECT id, f % 3.0 AS a, f % CAST(i32 AS DOUBLE) AS b, CAST('1e300' AS DOUBLE) % f AS c, "
+      "-f % 7.5 AS e FROM t ORDER BY id")
+    # An integer literal's type: a BIGINT where its digits do not fit an INTEGER,
+    # -2147483648 among them; beside a TINYINT or SMALLINT, in CASE or coalesce, that
+    # type where it fits.
+    q("literal_types", "SELECT id, -2147483648 AS a, -(-2147483648) AS b, 127 * -2147483648 AS c, "
+      "CASE WHEN id > 3 THEN -108 ELSE CAST(NULL AS TINYINT) END AS e, "
+      "CASE WHEN id > 3 THEN i16 ELSE 7 END AS g, coalesce(CAST(NULL AS SMALLINT), 7) AS h FROM t ORDER BY id")
     q("casts", "SELECT id, CAST(i32 AS DOUBLE) AS a, CAST(id AS VARCHAR) AS b, i32::BIGINT AS c, "
       "TRY_CAST(s AS INTEGER) AS e, CAST('2020-01-01' AS DATE) AS g FROM t ORDER BY id")
     q("case", "SELECT id, CASE WHEN i32 > 0 THEN 'pos' WHEN i32 < 0 THEN 'neg' ELSE 'zero' END AS a, "
