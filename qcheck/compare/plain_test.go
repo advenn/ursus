@@ -74,8 +74,9 @@ func TestRunPlainAgainstUrsus(t *testing.T) {
 	}
 }
 
-// TestRunPlainTeeth: an engine answer with one integer cell moved by one is found,
-// in every case it is applied to.
+// TestRunPlainTeeth: an engine answer with one integer cell changed, a 0 to 1 and
+// any other to 0, which every integer type holds, is found in every case it is
+// applied to.
 func TestRunPlainTeeth(t *testing.T) {
 	applied := 0
 	moved := func(a *Answer) {
@@ -84,10 +85,10 @@ func TestRunPlainTeeth(t *testing.T) {
 				continue
 			}
 			for r, c := range a.Cells[j] {
-				if c == "" || c[1] == '-' {
+				if c == "" {
 					continue
 				}
-				a.Cells[j][r] = c + "0"
+				a.Cells[j][r] = "v0"
 				if c == "v0" {
 					a.Cells[j][r] = "v1"
 				}

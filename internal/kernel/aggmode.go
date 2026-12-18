@@ -553,7 +553,7 @@ func (a *modeAcc) SpillModes(sp ModeSpill) (bool, error) {
 		}
 	}
 	a.seen += int64(len(a.gid))
-	a.ints, a.keys, a.vals, a.nv, a.null = nil, KeyTable{}, nil, 0, -1
+	a.ints, a.keys, a.vals, a.valBytes, a.nv, a.null = nil, KeyTable{}, nil, 0, 0, -1
 	a.gid, a.vid, a.bits, a.scratch = nil, nil, nil, nil
 	a.sp = sp
 	return true, sp.EndRun()

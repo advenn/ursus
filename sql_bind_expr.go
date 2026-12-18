@@ -358,9 +358,11 @@ func (b *sqlBinder) binary(n *sql.Binary, sc *sqlScope) (Expr, error) {
 	case "/":
 		return x.Div(y), nil
 	case "//":
-		// DuckDB's // divides integers and truncates; of floats it is / (step 580).
+		// DuckDB's // divides integers and truncates; of floats it is /, but null for
+		// a zero divisor, where / is an infinity (step 580, the corpus's
+		// division_float).
 		if dt, err := typeOf(x.TruncDiv(y), sc, n); err == nil && dt.IsFloat() {
-			return x.Div(y), nil
+			return When(y.Eq(Lit(0.0))).Then(Null(dt)).Otherwise(x.Div(y)), nil
 		}
 		return x.TruncDiv(y), nil
 	case "%":
