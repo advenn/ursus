@@ -129,9 +129,30 @@ func isLiteral(e sql.Expr) bool {
 	case *sql.IntLit, *sql.NumLit, *sql.StringLit, *sql.NullLit, *sql.Param:
 		return true
 	case *sql.Unary:
-		return n.Op == "-" && isNumberLit(n.X)
+		_, _, ok := negatedNumber(n)
+		return ok
 	}
 	return false
+}
+
+// negatedNumber is e, one or more minus signs before a number, as that number and
+// whether the signs negate it: DuckDB's parser folds them into one literal, so
+// -(-32768) is the literal 32768 (step 580).
+func negatedNumber(e sql.Expr) (lit sql.Expr, neg, ok bool) {
+	for {
+		u, isUnary := e.(*sql.Unary)
+		if !isUnary {
+			return e, neg, isNumberLit(e) && neg
+		}
+		if u.Op != "-" {
+			return nil, false, false
+		}
+		neg = !neg
+		e = u.X
+		if isNumberLit(e) {
+			return e, neg, true
+		}
+	}
 }
 
 func isNumberLit(e sql.Expr) bool {
@@ -208,7 +229,7 @@ func (b *sqlBinder) expr(e sql.Expr, sc *sqlScope) (Expr, error) {
 	case *sql.IntLit, *sql.NumLit, *sql.StringLit, *sql.NullLit, *sql.BoolLit, *sql.TypedLit, *sql.Param:
 		return b.literal(e, nil)
 	case *sql.Unary:
-		if n.Op == "-" && isNumberLit(n.X) {
+		if isLiteral(n) {
 			return b.literal(e, nil)
 		}
 		x, err := b.expr(n.X, sc)
@@ -493,11 +514,12 @@ func (b *sqlBinder) literal(e sql.Expr, hint *dtype.DataType) (Expr, error) {
 	case *sql.NumLit:
 		return numLiteral(n.P, n.Text, false)
 	case *sql.Unary:
-		switch x := n.X.(type) {
+		lit, neg, _ := negatedNumber(n)
+		switch x := lit.(type) {
 		case *sql.IntLit:
-			return intLiteral(n.P, x.Text, true, hint)
+			return intLiteral(n.P, x.Text, neg, hint)
 		case *sql.NumLit:
-			return numLiteral(n.P, x.Text, true)
+			return numLiteral(n.P, x.Text, neg)
 		}
 	case *sql.StringLit:
 		if hint != nil {
@@ -545,15 +567,6 @@ func intLiteral(p sql.Pos, text string, neg bool, hint *dtype.DataType) (Expr, e
 			return Expr{}, sql.Errorf(p, uerr.KindValue, "the integer %s is too large", text)
 		}
 		return Lit(text).Cast(dtype.Int128), nil
-	}
-	// A literal whose digits do not fit an INTEGER is DuckDB's BIGINT constant, not
-	// an integer literal that takes the type it meets (step 580): -2147483648
-	// beside an INTEGER is a BIGINT.
-	if hint != nil && (v <= math.MinInt32 || v > math.MaxInt32) {
-		switch hint.ID() {
-		case dtype.TypeInt8, dtype.TypeInt16, dtype.TypeInt32, dtype.TypeUint8, dtype.TypeUint16, dtype.TypeUint32:
-			hint = nil
-		}
 	}
 	if hint != nil {
 		switch hint.ID() {

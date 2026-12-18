@@ -83,10 +83,14 @@ binder's, so every CI job holds it, not only the qcheck-duckdb job:
    floored Mod, exact (math.Mod's, both signs positive), given x's sign
    (`remainder_float`).
 5. **Integer literals' types.** `-2147483648` is a BIGINT in DuckDB, whose parser
-   negates the BIGINT 2147483648, and such a constant takes no type beside it; the
-   binder typed it an INTEGER, so `127 * -2147483648` wrapped. A CASE's literal
-   results are typed by its other results, as coalesce's were already: `THEN -108
-   ELSE <TINYINT>` is a TINYINT (`literal_types`).
+   negates the BIGINT 2147483648; the binder typed it an INTEGER, so `127 *
+   -2147483648` wrapped. Beside an INTEGER it still takes INTEGER, as any integer
+   literal that fits does (`coalesce(-2147483648, i32)`). DuckDB's parser folds a
+   chain of minus signs into the literal, so `-(-32768)` is the literal 32768, and
+   `coalesce(-2147483648, -(-32768))` two literals, a BIGINT; the binder took one
+   sign only. And a CASE's literal results are typed by its other results, as
+   coalesce's were already: `THEN -108 ELSE <TINYINT>` is a TINYINT
+   (`literal_types`).
 6. **An overflow DuckDB rewrites away.** DuckDB's expression rewriter turned
    `(i32a - (-9)) < 59` into `i32a < 50`, so the overflow ursus wraps raised nowhere
    and the rows differed. Plain's connection turns the rewriter off
