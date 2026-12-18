@@ -367,13 +367,13 @@ func (b *sqlBinder) binary(n *sql.Binary, sc *sqlScope) (Expr, error) {
 		return x.TruncDiv(y), nil
 	case "%":
 		// DuckDB's remainder takes the dividend's sign, as C's does. Of floats it is
-		// fmod, exact, and null for a zero divisor as // is (step 580): |x| mod |y|
-		// under ursus's floored Mod is math.Mod's, both signs positive, then given
-		// x's sign.
+		// fmod, exact, NaN for a zero divisor where // is null (step 580, the
+		// corpus's remainder_float): |x| mod |y| under ursus's floored Mod is
+		// math.Mod's, both signs positive, then given x's sign.
 		if dt, err := typeOf(x.TruncDiv(y), sc, n); err == nil && dt.IsFloat() {
 			xf, yf := x.Cast(dt), y.Cast(dt)
 			r := xf.Abs().Mod(yf.Abs())
-			return When(yf.Eq(Lit(0.0))).Then(Null(dt)).When(xf.Lt(Lit(0.0))).Then(r.Neg()).Otherwise(r), nil
+			return When(xf.Lt(Lit(0.0))).Then(r.Neg()).Otherwise(r), nil
 		}
 		return x.Sub(x.TruncDiv(y).Mul(y)), nil
 	case "^":
