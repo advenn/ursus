@@ -15,8 +15,8 @@ const corpusDir = "../testdata/corpus"
 // fails and is not marked open fails the test, so a finding is fixed or marked open
 // with the step that fixes it; a case marked open that no longer fails fails it as
 // stale, so its mark is removed once it is fixed and it stays a regression; a case
-// that fails another way fails it too. A DuckDB case is replayed by package duck's
-// TestCorpusAgainstDuckDB, in a build that links DuckDB.
+// that fails another way fails it too. A DuckDB case, duck or plain, is replayed by
+// package duck's TestCorpusAgainstDuckDB, in a build that links DuckDB.
 func TestCorpus(t *testing.T) {
 	cases, paths, err := LoadCorpus(corpusDir)
 	if err != nil {
@@ -34,7 +34,7 @@ func TestCorpus(t *testing.T) {
 		if c.Signature.Zero() {
 			t.Errorf("%s names no signature", name)
 		}
-		if c.Mode == ModeDuck {
+		if c.Mode == ModeDuck || c.Mode == ModePlain {
 			duck++
 			continue
 		}

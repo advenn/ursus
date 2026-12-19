@@ -402,7 +402,10 @@ func (b *sqlBinder) binary(n *sql.Binary, sc *sqlScope) (Expr, error) {
 		if dt, err := typeOf(x.TruncDiv(y), sc, n); err == nil && dt.IsFloat() {
 			xf, yf := x.Cast(dt), y.Cast(dt)
 			r := xf.Abs().Mod(yf.Abs())
-			return When(xf.Lt(Lit(0.0))).Then(r.Neg()).Otherwise(r), nil
+			// x's sign even where the remainder is zero: -0 % 1 is -0, which
+			// x < 0 misses and 1/x, -Inf, finds (qcheck plain, step 581).
+			neg := xf.Lt(Lit(0.0)).Or(Lit(1.0).Div(xf).Lt(Lit(0.0)))
+			return When(neg).Then(r.Neg()).Otherwise(r), nil
 		}
 		return x.Sub(x.TruncDiv(y).Mul(y)), nil
 	case "^":

@@ -1,0 +1,88 @@
+{
+  "format": 1,
+  "source": "plain",
+  "mode": "plain",
+  "seed": 1022020582,
+  "note": "found by PR #136's qcheck-duckdb job, qcheck plain -seed 1022020582 -cases 1, and shrunk there by qcheck plain -shrink: SQL % of floats gave -0 % 1 as +0, where DuckDB's fmod keeps the dividend's sign; fixed by step 581, a regression since",
+  "signature": {
+    "kind": "mismatch",
+    "what": "cell",
+    "op": "Div",
+    "type": "Float64"
+  },
+  "config": {
+    "threads": 1,
+    "batch": 8192,
+    "records": 1
+  },
+  "tables": [
+    {
+      "name": "t0",
+      "seed": 3106449835874954057,
+      "rows": 1,
+      "columns": [
+        {
+          "name": "f64b",
+          "type": "Float64",
+          "values": [
+            "-0"
+          ]
+        }
+      ]
+    }
+  ],
+  "query": {
+    "root": {
+      "op": "Select",
+      "in": {
+        "op": "Scan",
+        "table": "t0"
+      },
+      "cols": [
+        {
+          "name": "x1",
+          "e": {
+            "type": "Float64",
+            "bin": "Div",
+            "l": {
+              "type": "Int64",
+              "lit": 1
+            },
+            "r": {
+              "type": "Float64",
+              "bin": "Mod",
+              "l": {
+                "type": "Float64",
+                "col": "f64b"
+              },
+              "r": {
+                "type": "Int64",
+                "lit": 1
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "shrunk": {
+    "from": {
+      "tables": 1,
+      "rows": 333,
+      "columns": 4,
+      "ops": 4,
+      "exprs": 11,
+      "factors": 5
+    },
+    "to": {
+      "tables": 1,
+      "rows": 1,
+      "columns": 1,
+      "ops": 1,
+      "exprs": 5,
+      "factors": 0
+    },
+    "runs": 143,
+    "seconds": 0.2
+  }
+}
