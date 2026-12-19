@@ -90,6 +90,11 @@ func TestSQLRefusals(t *testing.T) {
 		{"COPY things TO 'x.csv'", ursus.ErrUnsupported, "COPY"},
 		{"SELECT * FROM 'x.parquet'", ursus.ErrUnsupported, "'x.parquet'"},
 		{"SELECT getenv('HOME') FROM things", ursus.ErrUnsupported, "getenv"},
+		// QUALIFY's alias for a select item that names no column, and a chain of
+		// aliases: refused where the select item is, not bound for ever (step 581).
+		{"SELECT r FROM things QUALIFY r = 2 ORDER BY R", ursus.ErrSchema, "r FROM"},
+		{"SELECT r FROM things QUALIFY zz", ursus.ErrSchema, "zz"},
+		{"SELECT id AS a, a AS b FROM things QUALIFY b > 1", ursus.ErrSchema, "a AS b"},
 		{"SELECT " + strings.Repeat("(", 300) + "1" + strings.Repeat(")", 300), ursus.ErrValue, ""},
 	}
 	for _, tc := range cases {

@@ -15,20 +15,31 @@ import (
 )
 
 // TestCorpusAgainstDuckDB replays the corpus's DuckDB cases, which package shrink's
-// TestCorpus leaves to a build that links DuckDB, under the same ratchet.
+// TestCorpus leaves to a build that links DuckDB, under the same ratchet: the duck
+// cases against Open's DuckDB, the plain ones (step 581) against OpenPlain's.
 func TestCorpusAgainstDuckDB(t *testing.T) {
 	d := open(t)
+	p, err := OpenPlain()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Close() })
 	cases, _, err := shrink.LoadCorpus("../testdata/corpus")
 	if err != nil {
 		t.Fatal(err)
 	}
 	n := 0
 	for _, c := range cases {
-		if c.Mode != shrink.ModeDuck {
+		engine := d
+		switch c.Mode {
+		case shrink.ModeDuck:
+		case shrink.ModePlain:
+			engine = p
+		default:
 			continue
 		}
 		n++
-		r, err := shrink.Replay(c, d, fuzzcheck.Limits{})
+		r, err := shrink.Replay(c, engine, fuzzcheck.Limits{})
 		if err != nil {
 			t.Errorf("%s: %v", c.Name(), err)
 			continue
