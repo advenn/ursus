@@ -219,9 +219,17 @@ func (b *sqlBinder) expr(e sql.Expr, sc *sqlScope) (Expr, error) {
 	case *sql.ColumnRef:
 		c, err := b.resolve(n, sc)
 		if err != nil {
-			// QUALIFY may name a result column by its alias.
+			// QUALIFY may name a result column by its alias. The alias's
+			// expression binds as the select list binds it, over the columns
+			// alone: SELECT r ... QUALIFY r, where no column is r, named itself
+			// for ever and overflowed the stack (step 581), and a chain of
+			// aliases is refused by the select list anyway.
 			if a, ok := b.aliases[foldName(n.Parts[0].Name)]; ok && len(n.Parts) == 1 && !b.holds(n, sc) {
-				return b.expr(a, sc)
+				aliases := b.aliases
+				b.aliases = nil
+				x, err := b.expr(a, sc)
+				b.aliases = aliases
+				return x, err
 			}
 			return Expr{}, err
 		}
