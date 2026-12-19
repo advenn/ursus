@@ -447,7 +447,11 @@ func (e *emitter) expr(x ast.Expr, in *rel) string {
 	case *ast.When:
 		return "CASE WHEN " + e.expr(x.Cond, in) + " THEN " + e.expr(x.Then, in) + " ELSE " + e.expr(x.Else, in) + " END"
 	case *ast.FillNull:
-		return "coalesce(" + e.expr(x.X, in) + ", " + e.expr(x.With, in) + ")"
+		// Both sides as FillNull's type, as sqlgen has it: coalesce takes their
+		// supertype, DOUBLE for a BIGINT column and a DOUBLE fill, where the
+		// model's FillNull keeps the column's, and a Sum of it the model holds
+		// exact is a float sum, summed in each engine's order (step 581).
+		return "coalesce(" + e.as(x.X, x.T, in) + ", " + e.as(x.With, x.T, in) + ")"
 	case *ast.Cast:
 		return e.cast(x, in)
 	}
@@ -458,6 +462,14 @@ func (e *emitter) expr(x ast.Expr, in *rel) string {
 var binOps = map[ast.BinOp]string{ast.Add: "+", ast.Sub: "-", ast.Mul: "*", ast.Div: "/", ast.FloorDiv: "//",
 	ast.Mod: "%", ast.Eq: "=", ast.Ne: "<>", ast.Lt: "<", ast.Le: "<=", ast.Gt: ">", ast.Ge: ">=",
 	ast.And: "AND", ast.Or: "OR"}
+
+// as is x as type t: x where it is a t, else a cast, under cast's exclusions.
+func (e *emitter) as(x ast.Expr, t model.Type, in *rel) string {
+	if x.Type() == t {
+		return e.expr(x, in)
+	}
+	return e.cast(&ast.Cast{X: x, To: t}, in)
+}
 
 func (e *emitter) cast(x *ast.Cast, in *rel) string {
 	from, to := x.X.Type(), x.To
