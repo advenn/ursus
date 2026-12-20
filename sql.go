@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -134,6 +135,17 @@ func (e *SQLError) Error() string { return e.Err.Error() }
 // Unwrap returns Err.
 func (e *SQLError) Unwrap() error { return e.Err }
 
+// bindPrefix is the prefix of the binder's own columns for query: __sql_, or
+// __sql1_, __sql2_ … where the query's text holds it, as an alias may.
+func bindPrefix(query string) string {
+	text := strings.ToLower(query)
+	prefix := "__sql_"
+	for i := 1; strings.Contains(text, prefix); i++ {
+		prefix = "__sql" + strconv.Itoa(i) + "_"
+	}
+	return prefix
+}
+
 func runSQL(ctx context.Context, query string, args []any, lookup func(string) (sqlTable, bool),
 	names func() []string) (*LazyFrame, error) {
 	if ctx == nil {
@@ -146,7 +158,7 @@ func runSQL(ctx context.Context, query string, args []any, lookup func(string) (
 	if err != nil {
 		return nil, sqlError(err)
 	}
-	b := &sqlBinder{ctx: ctx, lookup: lookup, names: names, args: args, used: make([]bool, len(args)),
+	b := &sqlBinder{ctx: ctx, lookup: lookup, names: names, args: args, used: make([]bool, len(args)), prefix: bindPrefix(query),
 		subField: map[*sql.ScalarSub]string{}, bound: map[*sql.ColumnRef]sqlCol{}, winField: map[*sql.Func]string{}}
 	lf, err := b.query(q)
 	if err != nil {

@@ -53,7 +53,7 @@ func (b *sqlBinder) attachWindows(lf *LazyFrame, sc *sqlScope, exprs []sql.Expr,
 	for _, f := range wins {
 		if sqlRanking[f.Name] && rid == "" {
 			b.seq++
-			rid = fmt.Sprintf("__sql_rid%d", b.seq)
+			rid = fmt.Sprintf(b.prefix+"rid%d", b.seq)
 			lf = lf.WithRowIndex(rid, 0)
 		}
 	}
@@ -108,7 +108,7 @@ func (b *sqlBinder) window(lf *LazyFrame, sc *sqlScope, f *sql.Func, rid string,
 		keys = append(keys, k)
 	}
 	b.seq++
-	field := fmt.Sprintf("__sql_w%d", b.seq)
+	field := fmt.Sprintf(b.prefix+"w%d", b.seq)
 	b.winField[f] = field
 	switch {
 	case sqlRanking[f.Name]:
@@ -168,7 +168,7 @@ func (b *sqlBinder) setQuery(q *sql.Query) (*LazyFrame, error) {
 		return lf, nil
 	}
 	b.seq++
-	name := fmt.Sprintf("__sql_set%d", b.seq)
+	name := fmt.Sprintf(b.prefix+"set%d", b.seq)
 	b.ctes = append(b.ctes, map[string]*sqlCTE{name: {lf: lf}})
 	defer func() { b.ctes = b.ctes[:len(b.ctes)-1] }()
 	p := q.P

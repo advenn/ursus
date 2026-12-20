@@ -3,6 +3,7 @@ package ursus
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/advenn/ursus/dtype"
 	"github.com/advenn/ursus/internal/sql"
@@ -186,6 +187,12 @@ func (b *sqlBinder) relOf(lf *LazyFrame, at0 sql.Node, qual string, names []stri
 	if len(names)+len(aliases) > 0 && max(len(names), len(aliases)) > schema.Len() {
 		return nil, sql.Errorf(at0.At(), uerr.KindValue, "%d names are given to the %d columns of %s",
 			max(len(names), len(aliases)), schema.Len(), qual)
+	}
+	for _, f := range schema.All() {
+		if strings.HasPrefix(strings.ToLower(f.Name), b.prefix) {
+			return nil, sql.Errorf(at0.At(), uerr.KindUnsupported, "the column %q of %s begins with %q, as the columns the binder adds do", f.Name, qual, b.prefix).
+				Hint("rename the column")
+		}
 	}
 	r := &sqlRel{lf: lf}
 	var proj []Expr
@@ -382,7 +389,25 @@ func (b *sqlBinder) commaJoin(rels []*sqlRel, conj []sql.Expr) (*sqlRel, []sql.E
 			rest = append(rest, c)
 		}
 	}
-	return cur, rest, nil
+	// The columns in FROM's order, as a star lists them, whatever order the joins
+	// took (the v0.10 audit's G1, step 583).
+	from := map[string]int{}
+	for i, r := range rels {
+		for _, c := range r.cols {
+			from[c.field] = i
+		}
+	}
+	idx := make([]int, len(cur.cols))
+	for i := range idx {
+		idx[i] = i
+	}
+	slices.SortStableFunc(idx, func(x, y int) int { return from[cur.cols[x].field] - from[cur.cols[y].field] })
+	out := &sqlRel{lf: cur.lf}
+	for _, i := range idx {
+		out.cols = append(out.cols, cur.cols[i])
+		out.fields = append(out.fields, cur.fields[i])
+	}
+	return out, rest, nil
 }
 
 // sqlKey is a join's key: an expression of its left side and one of its right, as
