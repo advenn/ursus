@@ -56,24 +56,24 @@ The "Step" column is where each finding is placed in §3.
 | G5 | `audit_canon_decimal_double` | `max(i32 * 5e-1)` is deduplicated with `max(i32 * 0.5)`, so a DOUBLE column comes back DECIMAL | DOUBLE | 583 |
 | G6 | `audit_internal_name_clash` | a user's column named `__sql_w1` is overwritten by the binder's own window column | the user's column | 583 |
 | G7 | `audit_duplicate_names_case` | ~~`id AS a, i32 AS A` answered~~ **withdrawn at step 583:** a frame's names are case-sensitive, so `a` and `A` are two columns, and DuckDB answers with both as ursus does; the probe expected a refusal wrongly, and is now `audit_names_differ_in_case` | — | — |
-| G8 | `audit_union_null_branch` | a NULL branch is typed INTEGER first, so BOOLEAN becomes Int32 1/0 and SMALLINT becomes INTEGER | the other branch's type | 584 |
+| G8 | `audit_union_null_branch` | a NULL branch is typed INTEGER first, so BOOLEAN becomes Int32 1/0 and SMALLINT becomes INTEGER | the other branch's type | 585 |
 | P1 | `audit_nested_comment` | a block comment ends at the first `*/`, so a different query is answered | comments nest | 583 |
 
 ### E. Expressions and types: silent wrong answers
 
 | ID | Probe | ursus | DuckDB | Step |
 | --- | --- | --- | --- | --- |
-| E1 | `audit_date_diff` | `d - d` is a Duration(s) | BIGINT days | 584 |
-| E2 | `audit_int_logic` | NOT, AND and OR of integers are bitwise, Int32 | BOOLEAN | 584 |
-| E3 | `audit_try_cast_decimal` | `TRY_CAST(dec AS INTEGER)` and to fewer decimal places give null for every value with a fraction | rounded half away from zero | 584 |
-| E4 | `audit_median_decimal` | median and quantile_cont of a DECIMAL are Float64 | DECIMAL(10,2) | 584 |
-| E5 | `audit_corr_degenerate` | corr with no pairs, or no spread, is NaN | NULL | 584 |
-| E6 | `audit_decimal_add_cap` | `dec * 2 + 1` is DECIMAL(19,2) | DECIMAL(18,2): the width-18 cap applies to + and - as well as * | 584 |
-| E7 | `audit_bigint_decimal_width` | `id * 0.5` is DECIMAL(18,1): BIGINT is taken as 18 digits | DECIMAL(21,1) | 584 |
-| E8 | `audit_round_decimal` | floor, ceil and round of DECIMAL(10,2) keep (11,2) | (10,0), or (10,1) for round(x, 1) | 584 |
-| E9 | `audit_round_integer` | floor and ceil of an integer stay integers | DOUBLE; round keeps the integer | 584 |
-| E10 | `audit_float32_literal` | `CAST(f AS FLOAT) * 2` is Float64 | FLOAT | 584 |
-| E11 | `audit_cast_float_precision` | `FLOAT(53)` is Float32 | DOUBLE for p > 24 | 584 |
+| E1 | `audit_date_diff` | `d - d` is a Duration(s) | BIGINT days | 585 |
+| E2 | `audit_int_logic` | NOT, AND and OR of integers are bitwise, Int32 | BOOLEAN | 585 |
+| E3 | `audit_try_cast_decimal` | `TRY_CAST(dec AS INTEGER)` and to fewer decimal places give null for every value with a fraction | rounded half away from zero | 585 |
+| E4 | `audit_median_decimal` | median and quantile_cont of a DECIMAL are Float64 | DECIMAL(10,2) | 585 |
+| E5 | `audit_corr_degenerate` | corr with no pairs, or no spread, is NaN | NULL | 585 |
+| E6 | `audit_decimal_add_cap` | `dec * 2 + 1` is DECIMAL(19,2) | DECIMAL(18,2): the width-18 cap applies to + and - as well as * | 585 |
+| E7 | `audit_bigint_decimal_width` | `id * 0.5` is DECIMAL(18,1): BIGINT is taken as 18 digits | DECIMAL(21,1) | 585 |
+| E8 | `audit_round_decimal` | floor, ceil and round of DECIMAL(10,2) keep (11,2) | (10,0), or (10,1) for round(x, 1) | 585 |
+| E9 | `audit_round_integer` | floor and ceil of an integer stay integers | DOUBLE; round keeps the integer | 585 |
+| E10 | `audit_float32_literal` | `CAST(f AS FLOAT) * 2` is Float64 | FLOAT | 585 |
+| E11 | `audit_cast_float_precision` | `FLOAT(53)` is Float32 | DOUBLE for p > 24 | 585 |
 | E12 | `audit_sqrt_negative`, `audit_ln_zero` | NaN, -Inf | an error | X row (§3) |
 | E13 | `audit_decimal_quotient` | `dec / 7` differs in the last bit: ursus rounds the exact quotient once | rounds twice | X row (§3) |
 
@@ -93,8 +93,8 @@ All are placed in step 586.
 
 | ID | Test | What | Step |
 | --- | --- | --- | --- |
-| H1 | `TestAuditChainsBindInTime` | `v % 7 % 7 …` (24 deep), the float form (12), and `CAST(… BETWEEN 0 AND 5 AS BIGINT)` (22) were each still binding after 30 s. Integer `%` names x twice, float `%` four times, and BETWEEN, IN and simple CASE name their operand per use. Every walk of the unshared tree is exponential. | 585 |
-| H2 | `TestAuditZeroSQLContext` | `var sc ursus.SQLContext; sc.Register(...)` panics: assignment to entry in nil map | 585 |
+| H1 | `TestAuditChainsBindInTime` | `v % 7 % 7 …` (24 deep), the float form (12), and `CAST(… BETWEEN 0 AND 5 AS BIGINT)` (22) were each still binding after 30 s. Integer `%` names x twice, float `%` four times, and BETWEEN, IN and simple CASE name their operand per use. Every walk of the unshared tree is exponential. | 584 |
+| H2 | `TestAuditZeroSQLContext` | `var sc ursus.SQLContext; sc.Register(...)` panics: assignment to entry in nil map | 584 |
 
 ### R. SQL DuckDB answers and ursus refuses
 
@@ -112,19 +112,19 @@ refused by name and listed there.
 | R6 | `audit_having_alias`, `audit_where_alias` | KindSchema | fix (DuckDB's aliases in WHERE, GROUP BY and HAVING; a column wins over an alias), 583 |
 | R7 | `audit_distinct_order_qualified`, `audit_distinct_order_expr` | ORDER BY must name a select column | fix: match by expression, 583 |
 | R8 | `audit_limit_huge` | LIMIT over 2³¹−1 | fix, 583 |
-| R9 | `audit_union_null_date` | KindType: Date and Int32 | fix with G8, 584 |
+| R9 | `audit_union_null_date` | KindType: Date and Int32 | fix with G8, 585 |
 | R10 | `audit_win_agg_grouped` | an aggregate over a window in a grouped query | §6 |
 | R11 | `audit_values_from` | VALUES in FROM; scope §1 lists it | fix the scope (§6), 587 |
-| R12 | `audit_date_plus_int`, `audit_date_vs_timestamp` | KindType | fix: date ± integer, and Date against Timestamp, 584 |
-| R13 | `audit_int_condition` | WHERE of an integer | fix with E2 (DuckDB casts to BOOLEAN), 584 |
-| R14 | `audit_hugeint_decimal`, `audit_decimal_pow`, `audit_decimal_div_mod` | an Int128 or Decimal operand has no common type, or `//` of a decimal | fix (HUGEINT as DECIMAL(38,0); `^` and `//` of decimals as DOUBLE; `%` of decimals as DuckDB types it), 584 |
-| R15 | `audit_round_negative` | round with negative places | fix, 584 |
-| R16 | `audit_distinct_filter` | DISTINCT with FILTER | fix: When(filter).Then(x) before Unique, 584 |
-| R17 | `audit_count_no_args` | count() | fix, 584 |
-| R18 | `audit_substr_long` | a length over 1000 | fix, 584 |
+| R12 | `audit_date_plus_int`, `audit_date_vs_timestamp` | KindType | fix: date ± integer, and Date against Timestamp, 585 |
+| R13 | `audit_int_condition` | WHERE of an integer | fix with E2 (DuckDB casts to BOOLEAN), 585 |
+| R14 | `audit_hugeint_decimal`, `audit_decimal_pow`, `audit_decimal_div_mod` | an Int128 or Decimal operand has no common type, or `//` of a decimal | fix (HUGEINT as DECIMAL(38,0); `^` and `//` of decimals as DOUBLE; `%` of decimals as DuckDB types it), 585 |
+| R15 | `audit_round_negative` | round with negative places | fix, 585 |
+| R16 | `audit_distinct_filter` | DISTINCT with FILTER | fix: When(filter).Then(x) before Unique, 585 |
+| R17 | `audit_count_no_args` | count() | fix, 585 |
+| R18 | `audit_substr_long` | a length over 1000 | fix, 585 |
 | R19 | `audit_left_right` | LEFT and RIGHT are reserved words, so left(s, 2) is a syntax error | fix, 586 |
-| R20 | `audit_cast_decimal_round` | a strict cast of a fraction to an integer fails at collect | fix with E3: DuckDB rounds, 584 |
-| R21 | `audit_param_string_date` | a string parameter against a DATE | fix: cast by the hint, as a string literal is, 584 |
+| R20 | `audit_cast_decimal_round` | a strict cast of a fraction to an integer fails at collect | fix with E3: DuckDB rounds, 585 |
+| R21 | `audit_param_string_date` | a string parameter against a DATE | fix: cast by the hint, as a string literal is, 585 |
 | R22 | `audit_lateral` | ErrValue "expected a table's name" | refuse LATERAL by name (§6 promises it), 586 |
 | R23 | `audit_limit_percent` | ErrValue "unexpected end" | refuse PERCENT by name, 586 |
 
@@ -137,8 +137,8 @@ recording, as regression cases.
 | --- | --- | --- |
 | 582 | Correlation | C1–C3, R1–R4; plant a non-European supplier of part 4 so the corpus's q2 sees C1 |
 | 583 | Structure | G1–G7, P1, R5–R8 |
-| 584 | Types | G8, E1–E11, R9, R12–R18, R20, R21 |
-| 585 | Hangs | H1 (bind each operand once, or share it), H2 |
+| 584 | Hangs | H1 (bind each operand once, or share it), H2 |
+| 585 | Types | G8, E1–E11, R9, R12–R18, R20, R21 |
 | 586 | Names and the parser | N1–N5, R19, R22, R23 |
 | 587 | v0.10.0 prepared | the scope's §1 and §6 corrected (R10, R11); E12 and E13 as X rows; then the guide, the CHANGELOG and the API list as planned |
 

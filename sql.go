@@ -55,6 +55,10 @@ func (c *SQLContext) Register(name string, lf *LazyFrame) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.tables == nil {
+		// The zero SQLContext is an empty one (the v0.10 audit's H2, step 584).
+		c.tables = map[string]sqlTable{}
+	}
 	c.tables[foldName(name)] = sqlTable{name: name, lf: lf}
 	return nil
 }
