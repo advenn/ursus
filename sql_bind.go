@@ -38,10 +38,40 @@ type sqlBinder struct {
 	// innermost last: a name only one further out holds is a correlation two
 	// levels deep (step 582).
 	outer []*sqlScope
+	// shared is an operand bound once that its construct names again, BETWEEN's,
+	// an IN list's or a simple CASE's, with the scope it was bound in: the second
+	// binding is the first's (the v0.10 audit's H1, step 584).
+	shared map[sql.Expr]sharedExpr
 	// prefix begins the names of the columns the binder adds: one the query's
 	// text does not hold, so a user's column is never one (the v0.10 audit's G6,
 	// step 583).
 	prefix string
+}
+
+type sharedExpr struct {
+	sc *sqlScope
+	x  Expr
+}
+
+// share binds e in sc once, a literal aside, so that each binding of e in sc until
+// the returned function is called is that one; a construct that names its
+// operand several times binds it so, in time linear in its nesting.
+func (b *sqlBinder) share(e sql.Expr, sc *sqlScope) (func(), error) {
+	if isLiteral(e) {
+		return func() {}, nil
+	}
+	if _, ok := b.shared[e]; ok {
+		return func() {}, nil
+	}
+	x, err := b.expr(e, sc)
+	if err != nil {
+		return nil, err
+	}
+	if b.shared == nil {
+		b.shared = map[sql.Expr]sharedExpr{}
+	}
+	b.shared[e] = sharedExpr{sc: sc, x: x}
+	return func() { delete(b.shared, e) }, nil
 }
 
 // enter notes sc as the scope around the subqueries bound until the returned

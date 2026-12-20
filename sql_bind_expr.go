@@ -78,6 +78,10 @@ func collectAggregates(e sql.Expr, out *[]*sql.Func) error {
 
 // typeOf is e's type over sc's schema; a refusal is placed at n, the SQL e binds.
 func typeOf(e Expr, sc *sqlScope, n sql.Node) (dtype.DataType, error) {
+	if treeSize(e.node(), map[expr.Node]int{}) > maxExprNodes {
+		return dtype.DataType{}, at(n, uerr.New(uerr.KindUnsupported, "sql", "the expression is too large: written out it has more than %d terms", maxExprNodes).
+			Hint("%% names its operand more than once; nest fewer of them, or compute the inner part as a column of a subquery"))
+	}
 	ns, err := expr.Expand(e.node(), sc.schema)
 	if err != nil {
 		return dtype.DataType{}, at(n, err)
@@ -90,6 +94,28 @@ func typeOf(e Expr, sc *sqlScope, n sql.Node) (dtype.DataType, error) {
 		return dtype.DataType{}, at(n, err)
 	}
 	return f.Type, nil
+}
+
+// maxExprNodes is the most terms a bound expression may have, counted as a tree.
+// The binder names some operands more than once (x % y is x - (x // y) * y), and
+// every walk of an expression visits a shared term once for each naming, so a
+// chain of them grows as a power of its length: v % 7 % 7 … 24 deep is 2^24
+// terms, which bound for minutes (the v0.10 audit's H1, step 584).
+const maxExprNodes = 1 << 16
+
+// treeSize is n's terms counted as a tree, past maxExprNodes counted no further.
+func treeSize(n expr.Node, memo map[expr.Node]int) int {
+	if v, ok := memo[n]; ok {
+		return v
+	}
+	s := 1
+	for _, c := range n.Children() {
+		if s += treeSize(c, memo); s > maxExprNodes {
+			break
+		}
+	}
+	memo[n] = s
+	return s
 }
 
 // at is err placed at n, where it has no place of its own: the same refusal, its
@@ -220,6 +246,9 @@ func (b *sqlBinder) alias(ref *sql.ColumnRef, sc *sqlScope) (Expr, bool, error) 
 }
 
 func (b *sqlBinder) expr(e sql.Expr, sc *sqlScope) (Expr, error) {
+	if s, ok := b.shared[e]; ok && s.sc == sc {
+		return s.x, nil
+	}
 	if g := sc.groups; g != nil {
 		c := b.canon(e, g.in)
 		if name, ok := g.keys[c]; ok {
@@ -287,6 +316,11 @@ func (b *sqlBinder) expr(e sql.Expr, sc *sqlScope) (Expr, error) {
 		}
 		return x.NeMissing(y), nil
 	case *sql.Between:
+		done, err := b.share(n.X, sc)
+		if err != nil {
+			return Expr{}, err
+		}
+		defer done()
 		lo, err := b.expr(&sql.Binary{P: n.P, Op: ">=", L: n.X, R: n.Lo}, sc)
 		if err != nil {
 			return Expr{}, err
@@ -303,6 +337,11 @@ func (b *sqlBinder) expr(e sql.Expr, sc *sqlScope) (Expr, error) {
 	case *sql.InList:
 		// x IN (a, b) is x = a OR x = b: a null in the list, or a null x, makes a
 		// row's answer null where no item equals it, as SQL's three-valued logic has.
+		done, err := b.share(n.X, sc)
+		if err != nil {
+			return Expr{}, err
+		}
+		defer done()
 		var x Expr
 		for i, item := range n.List {
 			eq, err := b.expr(&sql.Binary{P: n.P, Op: "=", L: n.X, R: item}, sc)
@@ -504,6 +543,13 @@ func (b *sqlBinder) caseExpr(n *sql.Case, sc *sqlScope) (Expr, error) {
 	vals, err := b.list(results, sc)
 	if err != nil {
 		return Expr{}, err
+	}
+	if n.Operand != nil {
+		done, err := b.share(n.Operand, sc)
+		if err != nil {
+			return Expr{}, err
+		}
+		defer done()
 	}
 	var w WhenBuilder
 	var t ThenBuilder

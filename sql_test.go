@@ -6,8 +6,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/advenn/ursus"
+	"github.com/advenn/ursus/internal/fuzzcheck"
 	"github.com/advenn/ursus/ursustest"
 )
 
@@ -177,4 +179,57 @@ func TestSQLContextTables(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+// TestSQLChainsBindInTime (step 584, the v0.10 audit's H1): a chain of the
+// constructs that name an operand more than once binds in time, answered or
+// refused as too large, never bound for minutes. Integer % is x - (x // y) * y,
+// float % names x four times; BETWEEN, an IN list and a simple CASE bind their
+// operand once now.
+func TestSQLChainsBindInTime(t *testing.T) {
+	between, in, kase := "v", "v", "v"
+	for range 22 {
+		between = "CAST(" + between + " BETWEEN 0 AND 5 AS BIGINT)"
+		in = "CAST(" + in + " IN (0, 1, 2) AS BIGINT)"
+		kase = "CASE " + kase + " WHEN 0 THEN 1 WHEN 1 THEN 0 ELSE 2 END"
+	}
+	queries := []string{
+		"SELECT v" + strings.Repeat(" % 7", 24) + " AS x FROM self",
+		"SELECT CAST(v AS DOUBLE)" + strings.Repeat(" % 7", 12) + " AS x FROM self",
+		"SELECT " + between + " AS x FROM self",
+		"SELECT " + in + " AS x FROM self",
+		"SELECT " + kase + " AS x FROM self",
+		"SELECT v" + strings.Repeat(" % 7", 6) + " AS x FROM self",
+	}
+	for i, q := range queries {
+		fuzzcheck.Run(t, fuzzcheck.Limits{Wall: 20 * time.Second, Alloc: 1 << 30, API: true}, func() error {
+			lf, err := sqlFrame().SQL(t.Context(), q)
+			if err == nil {
+				_, err = lf.Collect(t.Context())
+			}
+			if err != nil && !errors.Is(err, ursus.ErrUnsupported) {
+				t.Errorf("query %d: %v", i, err)
+			}
+			if i == len(queries)-1 && err != nil {
+				t.Errorf("a chain of six %% is refused: %v", err)
+			}
+			return nil
+		})
+	}
+}
+
+// TestSQLZeroContext (step 584, the v0.10 audit's H2): the zero SQLContext is an
+// empty one; Register on it does not panic.
+func TestSQLZeroContext(t *testing.T) {
+	var sc ursus.SQLContext
+	if err := sc.Register("t", sqlFrame()); err != nil {
+		t.Fatal(err)
+	}
+	lf, err := sc.Execute(t.Context(), "SELECT count(*) AS n FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lf.Collect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 }
