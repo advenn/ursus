@@ -680,4 +680,49 @@ def cases() -> list[Case]:
     q("audit_round_negative", "SELECT id, round(f, -1) AS a, round(f, -2) AS b FROM t ORDER BY id",
       float="rel:1e-12")
     q("audit_param_string_date", "SELECT id FROM t WHERE d >= $1 ORDER BY id", args=["2020-03-01"])
+
+    # The v0.10 audit's DECIMAL and FLOAT typing probes (step 586): a HUGEINT
+    # beside a DECIMAL; ^, // and sqrt of decimals as DOUBLE; DECIMAL widths of +,
+    # - and BIGINT; floor, ceil and round typed as DuckDB types them; a FLOAT beside
+    # literals; median of a DECIMAL; FLOAT(p).
+    q("audit_hugeint_decimal", "SELECT s, 100.0 * sum(i32) / count(*) AS pct, sum(i16) * 0.5 AS half FROM t "
+      "GROUP BY s HAVING sum(i32) > 2.5 ORDER BY s", float="rel:1e-12")
+    q("audit_decimal_pow", "SELECT id, abs(f) ^ 0.5 AS a, power(abs(i16), 0.5) AS b, dec ^ 2 AS c, "
+      "sqrt(abs(dec)) AS e FROM t ORDER BY id", float="rel:1e-12")
+    q("audit_decimal_div", "SELECT id, dec // 2 AS a, i32 // 2.5 AS b FROM t ORDER BY id")
+    refused("audit_decimal_mod", "SELECT dec % 3 AS c FROM t", "% of a DECIMAL")
+    q("audit_decimal_add_cap", "SELECT id, dec * 2 + 1 AS a, dec * dec - dec AS b FROM t ORDER BY id")
+    q("audit_bigint_decimal_width", "SELECT id, id * 0.5 AS a, id * dec AS b FROM t ORDER BY id")
+    q("audit_round_decimal", "SELECT id, floor(dec) AS a, ceil(dec) AS b, round(dec) AS c, round(dec, 1) AS e "
+      "FROM t ORDER BY id")
+    q("audit_round_integer", "SELECT id, floor(i32) AS a, ceil(i16) AS b, round(id) AS c, round(i32, 1) AS e "
+      "FROM t ORDER BY id")
+    q("audit_float32_literal", "SELECT id, CAST(f AS FLOAT) * 2 AS a, CAST(f AS FLOAT) - 1 AS b, "
+      "CAST(f AS FLOAT) * 0.5 AS c, sqrt(abs(CAST(f AS FLOAT))) AS e FROM t ORDER BY id", float="rel:1e-6")
+    q("audit_median_decimal", "SELECT b, median(dec) AS m, quantile_cont(dec, 0.25) AS q FROM t "
+      "GROUP BY b ORDER BY b")
+    q("audit_cast_float_precision", "SELECT id, CAST(f AS FLOAT(53)) AS a, f::FLOAT(10), CAST(i32 AS FLOAT(30)) "
+      "FROM t ORDER BY id", float="rel:1e-6")
+
+    # The v0.10 audit's names and parser probes (step 587): NOT folded into IN and
+    # comparisons; negated and odd literals; keywords quoted; ASC kept; capitals
+    # bare; LEFT and RIGHT as functions; LATERAL and LIMIT % refused by name. Then
+    # the names of functions that are, or are not, keywords; doubles about the
+    # exponent's thresholds; a window's NULLS.
+    q("audit_names_not_in", "SELECT id, NOT i32 IN (1, 2), NOT NOT i32 > 0, NOT (i32 NOT IN (3)) FROM t ORDER BY id")
+    q("audit_names_folded_literals", "SELECT id, - -1, -(-2), -0, -0.0, 5., 1e20, 2.5e-5 FROM t ORDER BY id")
+    q("audit_names_keyword_column", "SELECT id, -dec, abs(dec), dec IS NULL, quarter(d) FROM t ORDER BY id")
+    q("audit_names_window_asc", "SELECT id, row_number() OVER (ORDER BY id ASC), rank() OVER "
+      "(PARTITION BY b ORDER BY i32 ASC NULLS FIRST) FROM t ORDER BY id")
+    q("audit_names_upper_ident", "SELECT id, -I32, I32 IS NULL, abs(I32) FROM t ORDER BY id")
+    q("audit_left_right", "SELECT id, left(s, 2) AS a, right(s, 2) AS b FROM t ORDER BY id")
+    refused("audit_lateral", "SELECT t.id, x.n FROM t, LATERAL (SELECT count(*) AS n FROM t AS v "
+            "WHERE v.i32 < t.i32) AS x", "LATERAL")
+    refused("audit_limit_percent", "SELECT id FROM t LIMIT 10%", "PERCENT")
+    q("audit_names_keyword_functions", "SELECT id, greatest(i32, i16), least(i32, i16), nullif(i32, 0), "
+      "year(d), month(d), left(s, 1), right(s, 0) FROM t ORDER BY id")
+    q("audit_names_double_literals", "SELECT id, 1e3, 1e15, 1e16, 1e-4, 1e-5, -1e20, 1.5e300, 12.5e-1 "
+      "FROM t WHERE id < 2 ORDER BY id")
+    q("audit_names_window_nulls", "SELECT id, row_number() OVER (ORDER BY i32 DESC NULLS LAST, id) FROM t "
+      "ORDER BY id")
     return out
