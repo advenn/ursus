@@ -5,9 +5,9 @@ package ursus_test
 // of tables, whose scans read only columns the query names. A property of every
 // plan rather than golden text: the bar is the absence of a cross product and of
 // unread columns, and text would change with every rule that moves a node. A cross
-// join one of whose sides is an aggregate without keys is one row beside each, the
-// binder's way of attaching an uncorrelated scalar subquery (q11, q22) or NOT IN's
-// counts (q16), and is allowed.
+// join one of whose sides is an aggregate without keys is one row at most beside
+// each, the binder's way of attaching an uncorrelated scalar subquery (q11, q22) or
+// NOT IN's counts (q16), and is allowed.
 
 import (
 	"regexp"
@@ -100,7 +100,8 @@ func TestSQLPDSHPlans(t *testing.T) {
 }
 
 // oneRowSide reports whether the join at lines[at] has a side that is, under
-// projections alone, an aggregate without keys: one row.
+// projections and filters alone, an aggregate without keys: one row at most. The
+// optimizer pushes a filter onto that side where it reads that side alone (q16).
 func oneRowSide(lines []string, at int) bool {
 	indent := func(l string) int { return len(l) - len(strings.TrimLeft(l, " ")) }
 	d := indent(lines[at])
@@ -115,7 +116,7 @@ func oneRowSide(lines []string, at int) bool {
 			if strings.HasPrefix(node, "AGGREGATE [] ->") {
 				return true
 			}
-			if !strings.HasPrefix(node, "PROJECT ") {
+			if !strings.HasPrefix(node, "PROJECT ") && !strings.HasPrefix(node, "FILTER ") {
 				break
 			}
 		}
