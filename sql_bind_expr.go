@@ -1295,6 +1295,17 @@ func (b *sqlBinder) function(f *sql.Func, sc *sqlScope) (Expr, error) {
 		}
 		xs, err := b.list(f.Args, sc)
 		return Coalesce(xs...), err
+	case "greatest", "least":
+		// Nulls are skipped, null where every value is, NaN the largest: DuckDB's
+		// rules and MaxHorizontal's (step 587).
+		if len(f.Args) == 0 {
+			return Expr{}, sql.Errorf(f.P, uerr.KindValue, "%s takes an argument at least", f.Name)
+		}
+		xs, err := b.list(f.Args, sc)
+		if f.Name == "greatest" {
+			return MaxHorizontal(xs...), err
+		}
+		return MinHorizontal(xs...), err
 	case "nullif":
 		if err := args(2); err != nil {
 			return Expr{}, err
