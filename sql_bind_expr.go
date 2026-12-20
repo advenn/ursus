@@ -439,6 +439,26 @@ func (b *sqlBinder) isDecimal(x Expr, sc *sqlScope, n sql.Node) bool {
 	return err == nil && dt.ID() == dtype.TypeDecimal
 }
 
+// isFloat reports whether x is a FLOAT or a DOUBLE.
+func (b *sqlBinder) isFloat(x Expr, sc *sqlScope, n sql.Node) bool {
+	dt, err := typeOf(x, sc, n)
+	return err == nil && dt.IsFloat()
+}
+
+// decimalQuantile is q, a DOUBLE quantile of a DECIMAL of type dt, as DuckDB gives
+// it, in dt: DuckDB interpolates the scaled integers, lo + ⌊(hi − lo)·d⌋, the
+// floor of the exact quantile in units of the last place, where q is that quantile
+// to a double's precision. A float a hair below an exact unit is taken as the unit
+// before the floor (the v0.10 audit's E4, step 586).
+func decimalQuantile(q Expr, dt dtype.DataType) Expr {
+	unit := Lit(math.Pow10(int(dt.Scale())))
+	scaled := q.Mul(unit)
+	near := scaled.Round(0, RoundHalfAwayFromZero)
+	tol := Lit(1e-9).Mul(MaxHorizontal(scaled.Abs(), Lit(1.0)))
+	snapped := When(scaled.Sub(near).Abs().Le(tol)).Then(near).Otherwise(scaled)
+	return snapped.Floor().Div(unit).Cast(dt)
+}
+
 // hugeDecimal is x and y with a HUGEINT beside a DECIMAL a DECIMAL(38,0), as DuckDB
 // takes it, where ursus counts an Int128's 39 digits past any Decimal's: sum of an
 // INTEGER times 0.5, or compared with 2.5 (the v0.10 audit's R14, step 586). A
@@ -563,8 +583,10 @@ func (b *sqlBinder) binary(n *sql.Binary, sc *sqlScope) (Expr, error) {
 	case "^", "//":
 		x, y = b.floats(x, y, sc, n)
 	case "%":
-		if b.isDecimal(x, sc, n.L) || b.isDecimal(y, sc, n.R) {
-			return Expr{}, sql.Errorf(n.P, uerr.KindUnsupported, "%% of a DECIMAL is not supported").
+		// Beside a DOUBLE a DECIMAL is a DOUBLE, and % is fmod; of DECIMALs and
+		// integers alone it is refused.
+		if (b.isDecimal(x, sc, n.L) || b.isDecimal(y, sc, n.R)) && !b.isFloat(x, sc, n.L) && !b.isFloat(y, sc, n.R) {
+			return Expr{}, sql.Errorf(n.P, uerr.KindUnsupported, "%s of a DECIMAL is not supported", "%").
 				Hint("cast it to DOUBLE, or to an integer")
 		}
 	}
@@ -1093,7 +1115,7 @@ func (b *sqlBinder) aggregate(f *sql.Func, in *sqlScope) (Expr, error) {
 		// Of a DECIMAL, a DECIMAL of its type, as DuckDB has it (the v0.10 audit's
 		// E4, step 586).
 		if dt, err := typeOf(x, in, f.Args[0]); err == nil && dt.ID() == dtype.TypeDecimal {
-			return x.Median().Cast(dt), nil
+			return decimalQuantile(x.Median(), dt), nil
 		}
 		return x.Median(), nil
 	case "quantile_cont":
@@ -1102,7 +1124,7 @@ func (b *sqlBinder) aggregate(f *sql.Func, in *sqlScope) (Expr, error) {
 			return Expr{}, sql.Errorf(f.Args[1].At(), uerr.KindValue, "quantile_cont's quantile is a number from 0 to 1")
 		}
 		if dt, err := typeOf(x, in, f.Args[0]); err == nil && dt.ID() == dtype.TypeDecimal {
-			return x.Quantile(q, InterpLinear).Cast(dt), nil
+			return decimalQuantile(x.Quantile(q, InterpLinear), dt), nil
 		}
 		return x.Quantile(q, InterpLinear), nil
 	}
