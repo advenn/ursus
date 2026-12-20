@@ -1,10 +1,13 @@
 package ursus_test
 
 // The v0.10 bar's plans (v0.10-scope.md §7, step 588): PDS-H's 22 queries, as the
-// sqlcorpus holds them over its recorded tables, bind to plans with no cross join,
-// whose scans read only columns the query names. A property of every plan rather
-// than golden text: the bar is the absence of a cross join and of unread columns,
-// and text would change with every rule that moves a node.
+// sqlcorpus holds them over its recorded tables, bind to plans with no cross join
+// of tables, whose scans read only columns the query names. A property of every
+// plan rather than golden text: the bar is the absence of a cross product and of
+// unread columns, and text would change with every rule that moves a node. A cross
+// join one of whose sides is an aggregate without keys is one row beside each, the
+// binder's way of attaching an uncorrelated scalar subquery (q11, q22) or NOT IN's
+// counts (q16), and is allowed.
 
 import (
 	"regexp"
@@ -60,11 +63,12 @@ func TestSQLPDSHPlans(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, line := range strings.Split(plan, "\n") {
+			lines := strings.Split(plan, "\n")
+			for i, line := range lines {
 				s := strings.TrimSpace(line)
 				switch {
-				case strings.HasPrefix(s, "JOIN CROSS"):
-					t.Errorf("a cross join: %s", s)
+				case strings.HasPrefix(s, "JOIN CROSS") && !oneRowSide(lines, i):
+					t.Errorf("a cross join of two sides of many rows: %s", s)
 				case strings.HasPrefix(s, "projection: *"):
 					// Every column read: right only for a table whose every column
 					// the query names.
@@ -93,4 +97,28 @@ func TestSQLPDSHPlans(t *testing.T) {
 	if n != 22 {
 		t.Errorf("the corpus holds %d of PDS-H's queries, not 22", n)
 	}
+}
+
+// oneRowSide reports whether the join at lines[at] has a side that is, under
+// projections alone, an aggregate without keys: one row.
+func oneRowSide(lines []string, at int) bool {
+	indent := func(l string) int { return len(l) - len(strings.TrimLeft(l, " ")) }
+	d := indent(lines[at])
+	for i := at + 1; i < len(lines) && (strings.TrimSpace(lines[i]) == "" || indent(lines[i]) > d); i++ {
+		side := strings.TrimSpace(lines[i])
+		if indent(lines[i]) != d+2 || side != "left:" && side != "right:" {
+			continue
+		}
+		// The side's node, and below each projection its one child.
+		for j := i + 1; j < len(lines) && indent(lines[j]) == d+4+2*(j-i-1); j++ {
+			node := strings.TrimSpace(lines[j])
+			if strings.HasPrefix(node, "AGGREGATE [] ->") {
+				return true
+			}
+			if !strings.HasPrefix(node, "PROJECT ") {
+				break
+			}
+		}
+	}
+	return false
 }
