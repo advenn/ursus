@@ -433,6 +433,58 @@ func (b *sqlBinder) truth(x Expr, sc *sqlScope, n sql.Node) Expr {
 	return x
 }
 
+// isDecimal reports whether x is a DECIMAL.
+func (b *sqlBinder) isDecimal(x Expr, sc *sqlScope, n sql.Node) bool {
+	dt, err := typeOf(x, sc, n)
+	return err == nil && dt.ID() == dtype.TypeDecimal
+}
+
+// hugeDecimal is x and y with a HUGEINT beside a DECIMAL a DECIMAL(38,0), as DuckDB
+// takes it, where ursus counts an Int128's 39 digits past any Decimal's: sum of an
+// INTEGER times 0.5, or compared with 2.5 (the v0.10 audit's R14, step 586). A
+// comparison casts both to the DECIMAL's scale at width 38.
+func (b *sqlBinder) hugeDecimal(x, y Expr, sc *sqlScope, n *sql.Binary, compare bool) (Expr, Expr) {
+	xt, err := typeOf(x, sc, n.L)
+	if err != nil {
+		return x, y
+	}
+	yt, err := typeOf(y, sc, n.R)
+	if err != nil {
+		return x, y
+	}
+	huge, dec := func(t dtype.DataType) bool { return t.ID() == dtype.TypeInt128 }, func(t dtype.DataType) bool { return t.ID() == dtype.TypeDecimal }
+	switch {
+	case huge(xt) && dec(yt) && compare:
+		t := dtype.Decimal(dtype.MaxDecimalPrecision, yt.Scale())
+		return x.Cast(t), y.Cast(t)
+	case dec(xt) && huge(yt) && compare:
+		t := dtype.Decimal(dtype.MaxDecimalPrecision, xt.Scale())
+		return x.Cast(t), y.Cast(t)
+	case huge(xt) && dec(yt):
+		return x.Cast(dtype.Decimal(dtype.MaxDecimalPrecision, 0)), y
+	case dec(xt) && huge(yt):
+		return x, y.Cast(dtype.Decimal(dtype.MaxDecimalPrecision, 0))
+	}
+	return x, y
+}
+
+// floats is x and y as DOUBLEs where either is a DECIMAL or a float: ^ and // of
+// them are DuckDB's DOUBLE operations (the v0.10 audit's R14, step 586).
+func (b *sqlBinder) floats(x, y Expr, sc *sqlScope, n *sql.Binary) (Expr, Expr) {
+	xt, err := typeOf(x, sc, n.L)
+	if err != nil {
+		return x, y
+	}
+	yt, err := typeOf(y, sc, n.R)
+	if err != nil {
+		return x, y
+	}
+	if xt.ID() == dtype.TypeDecimal || yt.ID() == dtype.TypeDecimal || xt.IsFloat() || yt.IsFloat() {
+		return x.Cast(dtype.Float64), y.Cast(dtype.Float64)
+	}
+	return x, y
+}
+
 // dateTime is x and y to compare, a DATE beside a TIMESTAMP cast to it, as DuckDB
 // compares them (the audit's R12).
 func (b *sqlBinder) dateTime(x, y Expr, sc *sqlScope, n *sql.Binary) (Expr, Expr) {
@@ -505,6 +557,16 @@ func (b *sqlBinder) binary(n *sql.Binary, sc *sqlScope) (Expr, error) {
 	switch n.Op {
 	case "=", "!=", "<", "<=", ">", ">=":
 		x, y = b.dateTime(x, y, sc, n)
+		x, y = b.hugeDecimal(x, y, sc, n, true)
+	case "+", "-", "*", "/":
+		x, y = b.hugeDecimal(x, y, sc, n, false)
+	case "^", "//":
+		x, y = b.floats(x, y, sc, n)
+	case "%":
+		if b.isDecimal(x, sc, n.L) || b.isDecimal(y, sc, n.R) {
+			return Expr{}, sql.Errorf(n.P, uerr.KindUnsupported, "%% of a DECIMAL is not supported").
+				Hint("cast it to DOUBLE, or to an integer")
+		}
 	}
 	switch n.Op {
 	case "+", "-":
@@ -512,9 +574,9 @@ func (b *sqlBinder) binary(n *sql.Binary, sc *sqlScope) (Expr, error) {
 			return v, nil
 		}
 		if n.Op == "+" {
-			return x.Add(y), nil
+			return b.capDecimal(x.Add(y), x, y, sc, n)
 		}
-		return x.Sub(y), nil
+		return b.capDecimal(x.Sub(y), x, y, sc, n)
 	case "*":
 		return b.mul(x, y, sc, n)
 	case "/":
@@ -566,7 +628,13 @@ func (b *sqlBinder) binary(n *sql.Binary, sc *sqlScope) (Expr, error) {
 // 18 where both operands fit in 18 digits (DuckDB multiplies them as int64s,
 // checking for overflow).
 func (b *sqlBinder) mul(x, y Expr, sc *sqlScope, n sql.Node) (Expr, error) {
-	p := x.Mul(y)
+	return b.capDecimal(x.Mul(y), x, y, sc, n)
+}
+
+// capDecimal is p, x's and y's DECIMAL product, sum or difference, at width 18
+// where both operands fit 18 digits and p would not: DuckDB's binding, which keeps
+// such a result in an int64 (for + and -, the v0.10 audit's E6, step 586).
+func (b *sqlBinder) capDecimal(p, x, y Expr, sc *sqlScope, n sql.Node) (Expr, error) {
 	dt, err := typeOf(p, sc, n)
 	if err != nil || dt.ID() != dtype.TypeDecimal {
 		return p, nil
@@ -595,7 +663,11 @@ func decimalWidth(dt dtype.DataType) int {
 	case dtype.TypeInt32, dtype.TypeUint32:
 		return 10
 	case dtype.TypeInt64:
-		return 18
+		return 19 // DuckDB's BIGINT is a DECIMAL(19,0) (the v0.10 audit's E7)
+	case dtype.TypeUint64:
+		return 20
+	case dtype.TypeInt128:
+		return 38
 	}
 	return 0
 }
@@ -663,14 +735,14 @@ func (b *sqlBinder) literal(e sql.Expr, hint *dtype.DataType) (Expr, error) {
 	case *sql.IntLit:
 		return intLiteral(n.P, n.Text, false, hint)
 	case *sql.NumLit:
-		return numLiteral(n.P, n.Text, false)
+		return float32Hinted(numLiteral(n.P, n.Text, false))(hint)
 	case *sql.Unary:
 		lit, neg, _ := negatedNumber(n)
 		switch x := lit.(type) {
 		case *sql.IntLit:
 			return intLiteral(n.P, x.Text, neg, hint)
 		case *sql.NumLit:
-			return numLiteral(n.P, x.Text, neg)
+			return float32Hinted(numLiteral(n.P, x.Text, neg))(hint)
 		}
 	case *sql.StringLit:
 		if hint != nil {
@@ -735,6 +807,11 @@ func intLiteral(p sql.Pos, text string, neg bool, hint *dtype.DataType) (Expr, e
 			}
 		case dtype.TypeInt64:
 			return Lit(v), nil
+		case dtype.TypeFloat32:
+			// Beside a FLOAT, a FLOAT where it is exact (the v0.10 audit's E10).
+			if v >= -1<<24 && v <= 1<<24 {
+				return Lit(float32(v)), nil
+			}
 		case dtype.TypeUint8:
 			if v >= 0 && v <= math.MaxUint8 {
 				return Lit(uint8(v)), nil
@@ -763,6 +840,17 @@ func intLiteral(p sql.Pos, text string, neg bool, hint *dtype.DataType) (Expr, e
 
 // numLiteral is a literal with a point, DuckDB's DECIMAL of its digits, or with an
 // exponent, a DOUBLE.
+// float32Hinted is a number literal beside a FLOAT: a FLOAT, as DuckDB types a
+// DECIMAL or an integer literal there (the v0.10 audit's E10, step 586).
+func float32Hinted(x Expr, err error) func(*dtype.DataType) (Expr, error) {
+	return func(hint *dtype.DataType) (Expr, error) {
+		if err != nil || hint == nil || hint.ID() != dtype.TypeFloat32 {
+			return x, err
+		}
+		return x.Cast(dtype.Float32), nil
+	}
+}
+
 func numLiteral(p sql.Pos, text string, neg bool) (Expr, error) {
 	if strings.ContainsAny(text, "eE") {
 		f, err := strconv.ParseFloat(text, 64)
@@ -868,6 +956,11 @@ func sqlType(t *sql.TypeName) (dtype.DataType, error) {
 	case "UBIGINT":
 		return dtype.Uint64, nil
 	case "FLOAT":
+		// FLOAT(p) is a DOUBLE past 24 bits, PostgreSQL's rule, which DuckDB keeps
+		// (the v0.10 audit's E11, step 586).
+		if len(t.Params) == 1 && t.Params[0] > 24 {
+			return dtype.Float64, nil
+		}
 		return dtype.Float32, nil
 	case "DOUBLE":
 		return dtype.Float64, nil
@@ -997,11 +1090,19 @@ func (b *sqlBinder) aggregate(f *sql.Func, in *sqlScope) (Expr, error) {
 	case "var_pop":
 		return x.Var(0), nil
 	case "median":
+		// Of a DECIMAL, a DECIMAL of its type, as DuckDB has it (the v0.10 audit's
+		// E4, step 586).
+		if dt, err := typeOf(x, in, f.Args[0]); err == nil && dt.ID() == dtype.TypeDecimal {
+			return x.Median().Cast(dt), nil
+		}
 		return x.Median(), nil
 	case "quantile_cont":
 		q, err := constFloat(f.Args[1])
 		if err != nil || q < 0 || q > 1 {
 			return Expr{}, sql.Errorf(f.Args[1].At(), uerr.KindValue, "quantile_cont's quantile is a number from 0 to 1")
+		}
+		if dt, err := typeOf(x, in, f.Args[0]); err == nil && dt.ID() == dtype.TypeDecimal {
+			return x.Quantile(q, InterpLinear).Cast(dt), nil
 		}
 		return x.Quantile(q, InterpLinear), nil
 	}
@@ -1079,27 +1180,57 @@ func (b *sqlBinder) function(f *sql.Func, sc *sqlScope) (Expr, error) {
 		}
 		return b.expr(f.Args[0], sc)
 	}
+	// double is the one argument as DuckDB's DOUBLE functions take it: a DECIMAL
+	// or a FLOAT cast to DOUBLE, as sqrt, exp and the logarithms answer (the v0.10
+	// audit's R14 and E10, step 586).
+	double := func(x Expr, err error) (Expr, error) {
+		if err != nil {
+			return x, err
+		}
+		if dt, err := typeOf(x, sc, f); err == nil && (dt.ID() == dtype.TypeDecimal || dt.ID() == dtype.TypeFloat32) {
+			return x.Cast(dtype.Float64), nil
+		}
+		return x, nil
+	}
+	// rounded is floor's, ceil's or round's answer r of x, typed as DuckDB types
+	// it: of a DECIMAL(p,s) a DECIMAL(p,places) (the audit's E8).
+	rounded := func(x, r Expr, places int) Expr {
+		if dt, err := typeOf(x, sc, f); err == nil && dt.ID() == dtype.TypeDecimal && places < int(dt.Scale()) {
+			return r.Cast(dtype.Decimal(dt.Precision(), uint8(places)))
+		}
+		return r
+	}
+	// integerToDouble is x, an integer cast to DOUBLE, as DuckDB's floor and ceil
+	// take one (the audit's E9).
+	integerToDouble := func(x Expr) Expr {
+		if dt, err := typeOf(x, sc, f); err == nil && dt.IsInteger() {
+			return x.Cast(dtype.Float64)
+		}
+		return x
+	}
 	switch f.Name {
 	case "abs":
 		x, err := one()
 		return x.Abs(), err
 	case "floor":
 		x, err := one()
-		return x.Floor(), err
+		x = integerToDouble(x)
+		return rounded(x, x.Floor(), 0), err
 	case "ceil", "ceiling":
 		x, err := one()
-		return x.Ceil(), err
+		x = integerToDouble(x)
+		return rounded(x, x.Ceil(), 0), err
 	case "sqrt":
-		x, err := one()
+		x, err := double(one())
 		return x.Sqrt(), err
 	case "exp":
-		x, err := one()
+		x, err := double(one())
 		return x.Exp(), err
 	case "ln":
-		x, err := one()
+		x, err := double(one())
 		return x.Ln(), err
 	case "log10":
-		x, err := one()
+		x, err := double(one())
 		return x.Log10(), err
 	case "sign":
 		// DuckDB's sign is a TINYINT, whatever its argument.
@@ -1111,21 +1242,25 @@ func (b *sqlBinder) function(f *sql.Func, sc *sqlScope) (Expr, error) {
 			return Expr{}, err
 		}
 		if len(f.Args) == 1 {
-			x, err := b.expr(f.Args[0], sc)
+			x, err := double(b.expr(f.Args[0], sc))
 			return x.Log10(), err
 		}
 		base, err := constFloat(f.Args[0])
 		if err != nil {
 			return Expr{}, sql.Errorf(f.Args[0].At(), uerr.KindUnsupported, "log's base is a number")
 		}
-		x, err := b.expr(f.Args[1], sc)
+		x, err := double(b.expr(f.Args[1], sc))
 		return x.Log(base), err
 	case "pow", "power":
 		if err := args(2); err != nil {
 			return Expr{}, err
 		}
 		x, y, err := b.pair(f.Args[0], f.Args[1], sc)
-		return x.Pow(y), err
+		if err != nil {
+			return Expr{}, err
+		}
+		x, y = b.floats(x, y, sc, &sql.Binary{P: f.P, Op: "^", L: f.Args[0], R: f.Args[1]})
+		return x.Pow(y), nil
 	case "round":
 		if err := args(1, 2); err != nil {
 			return Expr{}, err
@@ -1140,7 +1275,7 @@ func (b *sqlBinder) function(f *sql.Func, sc *sqlScope) (Expr, error) {
 		}
 		x, err := b.expr(f.Args[0], sc)
 		if err != nil || digits >= 0 {
-			return x.Round(max(digits, 0), RoundHalfAwayFromZero), err
+			return rounded(x, x.Round(max(digits, 0), RoundHalfAwayFromZero), digits), err
 		}
 		// Negative digits round to tens, hundreds…: x / 10^-d rounded, times 10^-d,
 		// as DuckDB computes it in a DOUBLE (the audit's R15, step 585).

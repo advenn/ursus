@@ -316,6 +316,14 @@ func TypeString(t *TypeName) string {
 		// however it was written: ::double is CAST(x AS "DOUBLE").
 		return `"` + t.Name + `"`
 	}
+	if t.Name == "FLOAT" && len(t.Params) == 1 {
+		// FLOAT(p) is DuckDB's FLOAT to 24 bits, and past them a DOUBLE, which it
+		// prints quoted as a type its grammar does not name (the v0.10 audit's E11).
+		if t.Params[0] > 24 {
+			return `"DOUBLE"`
+		}
+		return "FLOAT"
+	}
 	if len(t.Params) == 0 {
 		return t.Name
 	}
