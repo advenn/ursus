@@ -623,4 +623,32 @@ def cases() -> list[Case]:
             "(SELECT 1 FROM t AS v WHERE v.id = u.id AND v.i16 = t.i16))", "a correlation that deep")
     refused("audit_exists_qualify", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t AS u WHERE u.id = t.id "
             "QUALIFY row_number() OVER (ORDER BY u.i16, u.id) = 1)", "a correlated subquery with QUALIFY")
+
+    # The v0.10 audit's structure probes (step 583): a star over a comma join in
+    # FROM's order; GROUP BY ALL and HAVING alone; aliases in WHERE, HAVING and a
+    # grouped QUALIFY, a column winning over one; DISTINCT sorted by a select
+    # item's expression; a LIMIT past any frame; 5e-1 beside 0.5; a column named as
+    # the binder names its own; nested comments; two names alike but for case.
+    q("audit_comma_star_order", "SELECT * FROM region, supplier, nation WHERE s_nationkey = n_nationkey "
+      "AND n_regionkey = r_regionkey ORDER BY s_suppkey",
+      inputs={k: pdsh[k] for k in ("region", "supplier", "nation")})
+    q("audit_distinct_order_qualified", "SELECT DISTINCT t.s FROM t JOIN u ON t.id = u.id "
+      "ORDER BY t.s NULLS FIRST", inputs=tu)
+    q("audit_distinct_order_expr", "SELECT DISTINCT upper(s) FROM t ORDER BY upper(s) NULLS FIRST")
+    q("audit_having_alias", "SELECT s, count(*) AS n FROM t GROUP BY s HAVING n > 4 ORDER BY s")
+    q("audit_where_alias", "SELECT id, i32 * 2 AS x FROM t WHERE x > 10 ORDER BY id")
+    q("audit_where_alias_column_wins", "SELECT id, i32 * 100 AS i16 FROM t WHERE i16 > 100 ORDER BY id")
+    q("audit_qualify_alias_grouped", "SELECT s, count(*) AS n, rank() OVER (ORDER BY count(*) DESC, s "
+      "NULLS FIRST) AS r FROM t GROUP BY s QUALIFY r <= 3 ORDER BY r")
+    q("audit_group_by_all_constant", "SELECT 'k' AS tag, count(*) AS n FROM t WHERE id < 0 GROUP BY ALL")
+    q("audit_group_by_all_literal_only", "SELECT 'k' AS tag FROM t GROUP BY ALL")
+    q("audit_having_no_aggregate", "SELECT 'a' AS c FROM t HAVING 1 = 1")
+    q("audit_having_no_aggregate_false", "SELECT 'a' AS c FROM t HAVING 1 = 0")
+    q("audit_limit_huge", "SELECT id FROM t ORDER BY id LIMIT 3000000000")
+    q("audit_limit_huge_offset", "SELECT id FROM t ORDER BY id LIMIT 3000000000 OFFSET 38")
+    q("audit_canon_decimal_double", "SELECT max(i32 * 0.5) AS a, max(i32 * 5e-1) AS b FROM t")
+    q("audit_internal_name_clash", "SELECT __sql_w1 AS x, max(i32) OVER (PARTITION BY s) AS y FROM "
+      "(SELECT id AS __sql_w1, i32, s FROM t) AS z ORDER BY x")
+    q("audit_nested_comment", "SELECT id /* a /* b */ + 1000 -- */\nFROM t ORDER BY id")
+    q("audit_names_differ_in_case", "SELECT id AS a, i32 AS A FROM t ORDER BY id")
     return out
