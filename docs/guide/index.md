@@ -43,6 +43,13 @@ orders, its dates read as dates, unless a chapter says otherwise:
     Every join kind, keys, suffixes and validation, as-of joins, joins on a condition,
     and filters by another frame.
 
+-   :material-database-search:{ .lg .middle } **[SQL](sql.md)**
+
+    ---
+
+    Queries in DuckDB's dialect, bound to a LazyFrame: tables by name, parameters,
+    result names, and what SQL covers and refuses.
+
 -   :material-table-pivot:{ .lg .middle } **[Reshaping](reshaping.md)**
 
     ---

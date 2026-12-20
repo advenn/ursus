@@ -17,10 +17,24 @@ Step numbers below point at those records.
 
 ---
 
-## Unreleased — toward v0.10.0
+## v0.10.0 — 2026-12-20
 
-On master after v0.9.1: v0.10's theme, SQL in DuckDB's dialect
-([`v0.10-scope.md`](./context_files/v0.10-scope.md)), from step 575.
+Everything since `v0.9.1` (2026-12-15): steps 575 to 587, released by step 588
+([`v0.10-scope.md`](./context_files/v0.10-scope.md)). This is v0.10's theme, SQL in
+DuckDB's dialect: a query binds to a `*LazyFrame` through the same API a caller
+writes, so it shares the optimizer, the memory budget and the spilling, and its
+answers are DuckDB 1.5.5's, recorded and checked. PDS-H's 22 queries and h2o's 15
+run as written. A pre-release audit (step 581's FuzzSQL fix, then
+[`audit-0.10-sql.md`](./context_files/audit-0.10-sql.md)) found 61 defects in the
+SQL layer against DuckDB; steps 582 to 587 fixed them or refuse them by name. The
+[user guide](https://advenn.github.io/ursus/latest/guide/sql/) has a chapter on SQL.
+The API only adds: `api/v0.10.0.txt` lists API_TOTAL features, v0.9.1's 2,532 and
+API_NEW new. The tag is off master.
+
+### What a v0.9.1 user can trip on
+
+- Nothing outside SQL changed but step 580's fix below, and no module joined the
+  build: the SQL parser is ursus's own.
 
 ### Added
 
@@ -82,6 +96,29 @@ On master after v0.9.1: v0.10's theme, SQL in DuckDB's dialect
   Where ursus answers by its own rules, the scope's semantics table lists it: a
   float cast to an integer, text parsed as a number or a date, -0 beside +0 as a
   key.
+
+- **SQL checked by an audit before its release** (581–587). What the earlier
+  steps above describe now holds as follows. A correlated subquery whose FROM is a
+  comma join keeps its join keys (PDS-H q2's shape); `EXISTS` takes LIMIT and an
+  aggregate; a scalar subquery may stand in GROUP BY. WHERE, GROUP BY and HAVING see
+  the select list's aliases, a column winning over an alias, as DuckDB's do; ORDER
+  BY under DISTINCT matches an expression; LIMIT takes any BIGINT; block comments
+  nest. A set operation's NULL side takes the other side's type; a DATE less a DATE
+  is days, and a DATE plus an integer a DATE; NOT, AND, OR and a condition take an
+  integer as true where it is not 0; a DECIMAL cast to an integer or fewer places
+  rounds half away from zero; `corr` of no pairs is NULL; DISTINCT with FILTER,
+  `count()`, `round` to negative places, `greatest`, `least`, `left` and `right`
+  bind. DECIMAL results have DuckDB's widths, a HUGEINT beside a DECIMAL is a
+  DECIMAL(38,0), and `^`, `//`, `sqrt` and the logarithms take a DECIMAL as a
+  DOUBLE; FLOAT(p) past 24 bits is a DOUBLE. Result names fold NOT into IN and
+  comparisons and minus signs into numbers, print a DOUBLE as DuckDB does, keep
+  `ASC` and `NULLS` as written, and quote exactly DuckDB 1.5.5's keywords. A query
+  whose text would bind for minutes (BETWEEN, IN and simple CASE over nested
+  operands) binds its operand once, and one past 65,536 terms written out is
+  refused. Refused by name now: a correlation two levels deep, QUALIFY or OFFSET in a
+  correlated subquery, `LATERAL`, `LIMIT … PERCENT`, `%` of a DECIMAL.
+  `TestSQLPDSHPlans` checks that PDS-H's 22 plans have no cross join and read only
+  the columns their queries name.
 
 ### Fixed
 

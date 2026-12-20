@@ -114,10 +114,10 @@ refused by name and listed there.
 | R8 | `audit_limit_huge` | LIMIT over 2³¹−1 | fix, 583 |
 | R9 | `audit_union_null_date` | KindType: Date and Int32 | fix with G8, 585 |
 | R10 | `audit_win_agg_grouped` | an aggregate over a window in a grouped query | §6 |
-| R11 | `audit_values_from` | VALUES in FROM; scope §1 lists it | fix the scope (§6), 587 |
+| R11 | `audit_values_from` | VALUES in FROM; scope §1 lists it | fix the scope (§6), 588 |
 | R12 | `audit_date_plus_int`, `audit_date_vs_timestamp` | KindType | fix: date ± integer, and Date against Timestamp, 585 |
 | R13 | `audit_int_condition` | WHERE of an integer | fix with E2 (DuckDB casts to BOOLEAN), 585 |
-| R14 | `audit_hugeint_decimal`, `audit_decimal_pow`, `audit_decimal_div_mod` | an Int128 or Decimal operand has no common type, or `//` of a decimal | fix (HUGEINT as DECIMAL(38,0); `^` and `//` of decimals as DOUBLE; `%` of decimals as DuckDB types it), 586 |
+| R14 | `audit_hugeint_decimal`, `audit_decimal_pow`, `audit_decimal_div_mod` | an Int128 or Decimal operand has no common type, or `//` of a decimal | fix (HUGEINT as DECIMAL(38,0); `^` and `//` of decimals as DOUBLE; `%` of decimals as DuckDB types it), 586; as built, `%` of a DECIMAL is refused by name, `audit_decimal_mod` |
 | R15 | `audit_round_negative` | round with negative places | fix, 585 |
 | R16 | `audit_distinct_filter` | DISTINCT with FILTER | fix: When(filter).Then(x) before Unique, 585 |
 | R17 | `audit_count_no_args` | count() | fix, 585 |
