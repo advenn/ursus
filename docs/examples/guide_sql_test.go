@@ -65,8 +65,9 @@ func Example_sqlSelf() {
 
 func Example_sqlNames() {
 	// An expression without an alias is named as DuckDB names it.
-	lf, err := orders().SQL(context.Background(),
-		`SELECT "order", amount * 2, amount > 20 FROM self WHERE customer_id = 1 ORDER BY "order"`)
+	lf, err := orders().SQL(context.Background(), `
+		SELECT "order", amount * 2, amount > 20
+		FROM self WHERE customer_id = 1 ORDER BY "order"`)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -90,7 +91,8 @@ func Example_sqlAndMethods() {
 	if err := sc.Register("orders", orders()); err != nil {
 		log.Fatal(err)
 	}
-	lf, err := sc.Execute(ctx, `SELECT customer_id, sum(amount) AS total FROM orders GROUP BY ALL`)
+	lf, err := sc.Execute(ctx,
+		`SELECT customer_id, sum(amount) AS total FROM orders GROUP BY ALL`)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -113,7 +115,8 @@ func Example_sqlRefused() {
 	if err := sc.Register("orders", orders()); err != nil {
 		log.Fatal(err)
 	}
-	_, err := sc.Execute(context.Background(), "SELECT * FROM orders, LATERAL (SELECT 1) AS x")
+	_, err := sc.Execute(context.Background(),
+		"SELECT * FROM orders, LATERAL (SELECT 1) AS x")
 	var se *ursus.SQLError
 	if errors.As(err, &se) {
 		fmt.Println(se.Line, se.Column, errors.Is(err, ursus.ErrUnsupported))
