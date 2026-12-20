@@ -680,4 +680,27 @@ def cases() -> list[Case]:
     q("audit_round_negative", "SELECT id, round(f, -1) AS a, round(f, -2) AS b FROM t ORDER BY id",
       float="rel:1e-12")
     q("audit_param_string_date", "SELECT id FROM t WHERE d >= $1 ORDER BY id", args=["2020-03-01"])
+
+    # The v0.10 audit's DECIMAL and FLOAT typing probes (step 586): a HUGEINT
+    # beside a DECIMAL; ^, // and sqrt of decimals as DOUBLE; DECIMAL widths of +,
+    # - and BIGINT; floor, ceil and round typed as DuckDB types them; a FLOAT beside
+    # literals; median of a DECIMAL; FLOAT(p).
+    q("audit_hugeint_decimal", "SELECT s, 100.0 * sum(i32) / count(*) AS pct, sum(i16) * 0.5 AS half FROM t "
+      "GROUP BY s HAVING sum(i32) > 2.5 ORDER BY s", float="rel:1e-12")
+    q("audit_decimal_pow", "SELECT id, abs(f) ^ 0.5 AS a, power(abs(i16), 0.5) AS b, dec ^ 2 AS c, "
+      "sqrt(abs(dec)) AS e FROM t ORDER BY id", float="rel:1e-12")
+    q("audit_decimal_div", "SELECT id, dec // 2 AS a, i32 // 2.5 AS b FROM t ORDER BY id")
+    refused("audit_decimal_mod", "SELECT dec % 3 AS c FROM t", "% of a DECIMAL")
+    q("audit_decimal_add_cap", "SELECT id, dec * 2 + 1 AS a, dec * dec - dec AS b FROM t ORDER BY id")
+    q("audit_bigint_decimal_width", "SELECT id, id * 0.5 AS a, id * dec AS b FROM t ORDER BY id")
+    q("audit_round_decimal", "SELECT id, floor(dec) AS a, ceil(dec) AS b, round(dec) AS c, round(dec, 1) AS e "
+      "FROM t ORDER BY id")
+    q("audit_round_integer", "SELECT id, floor(i32) AS a, ceil(i16) AS b, round(id) AS c, round(i32, 1) AS e "
+      "FROM t ORDER BY id")
+    q("audit_float32_literal", "SELECT id, CAST(f AS FLOAT) * 2 AS a, CAST(f AS FLOAT) - 1 AS b, "
+      "CAST(f AS FLOAT) * 0.5 AS c, sqrt(abs(CAST(f AS FLOAT))) AS e FROM t ORDER BY id", float="rel:1e-6")
+    q("audit_median_decimal", "SELECT b, median(dec) AS m, quantile_cont(dec, 0.25) AS q FROM t "
+      "GROUP BY b ORDER BY b")
+    q("audit_cast_float_precision", "SELECT id, CAST(f AS FLOAT(53)) AS a, f::FLOAT(10), CAST(i32 AS FLOAT(30)) "
+      "FROM t ORDER BY id", float="rel:1e-6")
     return out
