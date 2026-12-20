@@ -114,7 +114,7 @@ refused by name and listed there.
 | R8 | `audit_limit_huge` | LIMIT over 2³¹−1 | fix, 583 |
 | R9 | `audit_union_null_date` | KindType: Date and Int32 | fix with G8, 585 |
 | R10 | `audit_win_agg_grouped` | an aggregate over a window in a grouped query | §6 |
-| R11 | `audit_values_from` | VALUES in FROM; scope §1 lists it | fix the scope (§6), 588 |
+| R11 | `audit_values_from` | VALUES in FROM; scope §1 lists it | fix the scope (§6), 589 |
 | R12 | `audit_date_plus_int`, `audit_date_vs_timestamp` | KindType | fix: date ± integer, and Date against Timestamp, 585 |
 | R13 | `audit_int_condition` | WHERE of an integer | fix with E2 (DuckDB casts to BOOLEAN), 585 |
 | R14 | `audit_hugeint_decimal`, `audit_decimal_pow`, `audit_decimal_div_mod` | an Int128 or Decimal operand has no common type, or `//` of a decimal | fix (HUGEINT as DECIMAL(38,0); `^` and `//` of decimals as DOUBLE; `%` of decimals as DuckDB types it), 586; as built, `%` of a DECIMAL is refused by name, `audit_decimal_mod` |
@@ -141,7 +141,7 @@ recording, as regression cases.
 | 585 | Semantics | G8, E1–E3, E5, R9, R12, R13, R15–R18, R20, R21 |
 | 586 | DECIMAL and FLOAT typing | E4, E6–E11, R14 |
 | 587 | Names and the parser | N1–N5, R19, R22, R23 |
-| 588 | v0.10.0 prepared | the scope's §1 and §6 corrected (R10, R11); E12 and E13 as X rows; then the guide, the CHANGELOG and the API list as planned |
+| 589 | v0.10.0 prepared | the scope's §1 and §6 corrected (R10, R11); E12 and E13 as X rows; then the guide, the CHANGELOG and the API list as planned |
 
 **X rows (documented differences).**
 - E12: sqrt of a negative number is NaN, and the log of zero is -Inf; DuckDB

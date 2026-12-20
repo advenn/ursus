@@ -19,7 +19,7 @@ Step numbers below point at those records.
 
 ## v0.10.0 — 2026-12-20
 
-Everything since `v0.9.1` (2026-12-15): steps 575 to 587, released by step 588
+Everything since `v0.9.1` (2026-12-15): steps 575 to 588, released by step 589
 ([`v0.10-scope.md`](./context_files/v0.10-scope.md)). This is v0.10's theme, SQL in
 DuckDB's dialect: a query binds to a `*LazyFrame` through the same API a caller
 writes, so it shares the optimizer, the memory budget and the spilling, and its
@@ -118,10 +118,16 @@ API_NEW new. The tag is off master.
   refused. Refused by name now: a correlation two levels deep, QUALIFY or OFFSET in a
   correlated subquery, `LATERAL`, `LIMIT … PERCENT`, `%` of a DECIMAL.
   `TestSQLPDSHPlans` checks that PDS-H's 22 plans have no cross join and read only
-  the columns their queries name.
+  the columns their queries name (588).
 
 ### Fixed
 
+- **A projection of columns alone asked for every column below it** (588). A
+  `Select` whose every expression is a column, renamed or not, passed down all the
+  columns it named, whatever the query above it used, so a scan below it read them
+  all; SQL's binder renames every table's columns this way, and each PDS-H query read
+  every column of every table. Such a projection now drops the columns nothing above
+  it uses. One that computes anything keeps every expression.
 - **Aggregates that keep rows measured their memory in quadratic time** (580).
   `Implode`, `First`, `Last`, `Item`, `MinBy`, `MaxBy` and `Mode` measured every part
   they had kept again on each batch, so a group-by over many small batches spent
