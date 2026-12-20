@@ -5,6 +5,7 @@ import (
 	"github.com/advenn/ursus/internal/expr"
 	"github.com/advenn/ursus/internal/uerr"
 	"slices"
+	"strings"
 )
 
 // projectionPushdown narrows every Scan to the columns actually used above it.
@@ -99,9 +100,16 @@ func (ps *pushState) pushdown(n Node, required map[string]struct{}) (Node, bool,
 	case *Project:
 		// A projection defines its own inputs: what its expressions read is
 		// exactly what the child must supply, regardless of what the parent asked
-		// for. This is where the set shrinks.
+		// for. This is where the set shrinks. A projection of columns alone drops
+		// the ones the parent does not require first, so a rename of every column,
+		// as SQL's binder writes over each table, prunes the scan below it (step
+		// 588).
+		exprs := t.Exprs
+		if kept, ok := columnsRequired(t.Exprs, required); ok {
+			exprs = kept
+		}
 		need := map[string]struct{}{}
-		for _, e := range t.Exprs {
+		for _, e := range exprs {
 			for _, name := range expr.RootNames(e) {
 				need[name] = struct{}{}
 			}
@@ -110,10 +118,10 @@ func (ps *pushState) pushdown(n Node, required map[string]struct{}) (Node, bool,
 		if err != nil {
 			return nil, false, err
 		}
-		if !changed {
+		if !changed && len(exprs) == len(t.Exprs) {
 			return t, false, nil
 		}
-		return t.WithChildren([]Node{child}), true, nil
+		return &Project{Input: child, Exprs: exprs}, true, nil
 
 	case *Filter:
 		// A filter consumes columns without producing them, so its predicates'
@@ -1001,4 +1009,33 @@ func (ps *pushState) pushdownConservative(n Node) (Node, bool, error) {
 		return n, false, nil
 	}
 	return n.WithChildren(newKids), true, nil
+}
+
+// columnsRequired is exprs less the columns required does not name, where every
+// expression is a column, renamed or not; ok is false where one computes. Such a
+// projection has its input's rows whatever it keeps, and raises no error, so
+// dropping a column changes nothing but the columns; one is kept where none is
+// required, so the rows are still counted. A computed expression may be an
+// aggregate, whose presence sets the row count, or may fail, so a projection that
+// holds one keeps every expression.
+func columnsRequired(exprs []expr.Node, required map[string]struct{}) ([]expr.Node, bool) {
+	for _, e := range exprs {
+		if a, ok := e.(*expr.Alias); ok {
+			e = a.Child
+		}
+		c, ok := e.(*expr.Col)
+		if !ok || c.Name == "*" || strings.HasPrefix(c.Name, "^") && strings.HasSuffix(c.Name, "$") {
+			return nil, false
+		}
+	}
+	kept := make([]expr.Node, 0, len(exprs))
+	for _, e := range exprs {
+		if _, ok := required[expr.OutputName(e)]; ok {
+			kept = append(kept, e)
+		}
+	}
+	if len(kept) == 0 && len(exprs) > 0 {
+		kept = append(kept, exprs[0])
+	}
+	return kept, true
 }
