@@ -138,6 +138,7 @@ func (b *sqlBinder) boolean(e sql.Expr, sc *sqlScope, clause string) (Expr, erro
 	if err != nil {
 		return Expr{}, err
 	}
+	x = b.truth(x, sc, e)
 	dt, err := typeOf(x, sc, e)
 	if err != nil {
 		return Expr{}, err
@@ -290,7 +291,7 @@ func (b *sqlBinder) expr(e sql.Expr, sc *sqlScope) (Expr, error) {
 		}
 		switch n.Op {
 		case "NOT":
-			return x.Not(), nil
+			return b.truth(x, sc, n.X).Not(), nil
 		case "-":
 			return x.Neg(), nil
 		}
@@ -383,13 +384,24 @@ func (b *sqlBinder) expr(e sql.Expr, sc *sqlScope) (Expr, error) {
 			return Expr{}, err
 		}
 		var x Expr
-		if isLiteral(n.X) {
+		if isLiteral(n.X) && !isDecimalText(n.X) {
 			x, err = b.literal(n.X, &dt)
 		} else {
 			x, err = b.expr(n.X, sc)
 		}
 		if err != nil {
 			return Expr{}, err
+		}
+		// A DECIMAL cast to an integer, or to fewer places, is rounded half away
+		// from zero first, as DuckDB rounds it, where ursus's cast of a fraction
+		// fails, or is null when lossy (the v0.10 audit's E3 and R20, step 585).
+		if xt, err := typeOf(x, sc, n.X); err == nil && xt.ID() == dtype.TypeDecimal {
+			switch {
+			case dt.IsInteger():
+				x = x.Round(0, RoundHalfAwayFromZero)
+			case dt.ID() == dtype.TypeDecimal && dt.Scale() < xt.Scale():
+				x = x.Round(int(dt.Scale()), RoundHalfAwayFromZero)
+			}
 		}
 		if n.Try {
 			return x.CastLossy(dt), nil
@@ -411,6 +423,64 @@ func (b *sqlBinder) expr(e sql.Expr, sc *sqlScope) (Expr, error) {
 	return Expr{}, sql.Errorf(e.At(), uerr.KindUnsupported, "%T is not supported", e)
 }
 
+// truth is x as a condition: an integer is true where it is not 0, as DuckDB casts
+// one to BOOLEAN for NOT, AND, OR and WHERE (the v0.10 audit's E2 and R13, step
+// 585), where ursus's Not, And and Or of integers are bitwise.
+func (b *sqlBinder) truth(x Expr, sc *sqlScope, n sql.Node) Expr {
+	if dt, err := typeOf(x, sc, n); err == nil && dt.IsInteger() {
+		return x.Cast(dtype.Bool)
+	}
+	return x
+}
+
+// dateTime is x and y to compare, a DATE beside a TIMESTAMP cast to it, as DuckDB
+// compares them (the audit's R12).
+func (b *sqlBinder) dateTime(x, y Expr, sc *sqlScope, n *sql.Binary) (Expr, Expr) {
+	xt, err := typeOf(x, sc, n.L)
+	if err != nil {
+		return x, y
+	}
+	yt, err := typeOf(y, sc, n.R)
+	if err != nil {
+		return x, y
+	}
+	switch {
+	case xt.ID() == dtype.TypeDate && yt.ID() == dtype.TypeDatetime:
+		return x.Cast(yt), y
+	case xt.ID() == dtype.TypeDatetime && yt.ID() == dtype.TypeDate:
+		return x, y.Cast(xt)
+	}
+	return x, y
+}
+
+// dateArith is DuckDB's arithmetic of dates: a DATE less a DATE is the days
+// between, a BIGINT, and a DATE plus or less an integer is the DATE that many days
+// on (the audit's E1 and R12, step 585); ok is false for other operands.
+func (b *sqlBinder) dateArith(op string, x, y Expr, sc *sqlScope, n *sql.Binary) (Expr, bool) {
+	xt, err := typeOf(x, sc, n.L)
+	if err != nil {
+		return Expr{}, false
+	}
+	yt, err := typeOf(y, sc, n.R)
+	if err != nil {
+		return Expr{}, false
+	}
+	days := func(d Expr) Expr { return d.Cast(dtype.Int32).Cast(dtype.Int64) }
+	date := func(v Expr) Expr { return v.Cast(dtype.Int32).Cast(dtype.Date) }
+	isDate := func(t dtype.DataType) bool { return t.ID() == dtype.TypeDate }
+	switch {
+	case op == "-" && isDate(xt) && isDate(yt):
+		return days(x).Sub(days(y)), true
+	case op == "+" && isDate(xt) && yt.IsInteger():
+		return date(days(x).Add(y.Cast(dtype.Int64))), true
+	case op == "-" && isDate(xt) && yt.IsInteger():
+		return date(days(x).Sub(y.Cast(dtype.Int64))), true
+	case op == "+" && xt.IsInteger() && isDate(yt):
+		return date(days(y).Add(x.Cast(dtype.Int64))), true
+	}
+	return Expr{}, false
+}
+
 func (b *sqlBinder) binary(n *sql.Binary, sc *sqlScope) (Expr, error) {
 	switch n.Op {
 	case "AND", "OR":
@@ -422,6 +492,7 @@ func (b *sqlBinder) binary(n *sql.Binary, sc *sqlScope) (Expr, error) {
 		if err != nil {
 			return Expr{}, err
 		}
+		x, y = b.truth(x, sc, n.L), b.truth(y, sc, n.R)
 		if n.Op == "AND" {
 			return x.And(y), nil
 		}
@@ -432,9 +503,17 @@ func (b *sqlBinder) binary(n *sql.Binary, sc *sqlScope) (Expr, error) {
 		return Expr{}, err
 	}
 	switch n.Op {
-	case "+":
-		return x.Add(y), nil
-	case "-":
+	case "=", "!=", "<", "<=", ">", ">=":
+		x, y = b.dateTime(x, y, sc, n)
+	}
+	switch n.Op {
+	case "+", "-":
+		if v, ok := b.dateArith(n.Op, x, y, sc, n); ok {
+			return v, nil
+		}
+		if n.Op == "+" {
+			return x.Add(y), nil
+		}
 		return x.Sub(y), nil
 	case "*":
 		return b.mul(x, y, sc, n)
@@ -731,6 +810,14 @@ func paramLiteral(p *sql.Param, v any, hint *dtype.DataType) (Expr, error) {
 		}
 		return Null(dtype.Null), nil
 	}
+	if s, ok := v.(string); ok && hint != nil {
+		// A string argument beside a DATE, a TIMESTAMP or a TIME is cast to it, as
+		// a string literal is (the v0.10 audit's R21, step 585).
+		switch hint.ID() {
+		case dtype.TypeDate, dtype.TypeDatetime, dtype.TypeTime:
+			return Lit(s).Cast(*hint), nil
+		}
+	}
 	if t, ok := v.(time.Time); ok && hint != nil {
 		switch hint.ID() {
 		case dtype.TypeDate:
@@ -820,6 +907,10 @@ func (b *sqlBinder) aggregate(f *sql.Func, in *sqlScope) (Expr, error) {
 		}
 		filter = &c
 	}
+	if f.Name == "count" && len(f.Args) == 0 && !f.Distinct {
+		// count() is count(*), as DuckDB has it (the audit's R17).
+		f = &sql.Func{P: f.P, Name: f.Name, Star: true, Filter: f.Filter}
+	}
 	if f.Name == "count" && f.Star {
 		if filter != nil {
 			return filter.Filter(*filter).Len().Cast(dtype.Int64), nil
@@ -856,9 +947,20 @@ func (b *sqlBinder) aggregate(f *sql.Func, in *sqlScope) (Expr, error) {
 			x = When(*filter).Then(x).Otherwise(Null(dtype.Float64))
 			y = When(*filter).Then(y).Otherwise(Null(dtype.Float64))
 		}
-		return Corr(x, y), nil
+		// No pair is DuckDB's NULL, where ursus's Corr is NaN; one pair is NaN in
+		// both (the v0.10 audit's E5, step 585).
+		pairs := x.IsNotNull().And(y.IsNotNull()).Sum()
+		return When(pairs.Eq(Lit(0))).Then(Null(dtype.Float64)).Otherwise(Corr(x, y)), nil
 	}
-	if filter != nil {
+	if filter != nil && f.Distinct {
+		// The rows FILTER leaves out are nulls, which DISTINCT's aggregates skip;
+		// a filter under Unique is refused (the v0.10 audit's R16, step 585).
+		dt, err := typeOf(x, in, f.Args[0])
+		if err != nil {
+			return Expr{}, err
+		}
+		x = When(*filter).Then(x).Otherwise(Null(dt))
+	} else if filter != nil {
 		x = x.Filter(*filter)
 	}
 	if f.Distinct {
@@ -906,6 +1008,16 @@ func (b *sqlBinder) aggregate(f *sql.Func, in *sqlScope) (Expr, error) {
 	return Expr{}, sql.Errorf(f.P, uerr.KindUnsupported, "the aggregate %s is not supported", f.Name)
 }
 
+// isDecimalText reports whether e is a number written with a fraction or an
+// exponent, perhaps negated: a DECIMAL or a DOUBLE, whatever type a cast gives it.
+func isDecimalText(e sql.Expr) bool {
+	if lit, _, ok := negatedNumber(e); ok {
+		e = lit
+	}
+	_, ok := e.(*sql.NumLit)
+	return ok
+}
+
 // constFloat is a numeric literal's value.
 func constFloat(e sql.Expr) (float64, error) {
 	neg := false
@@ -939,7 +1051,7 @@ func constInt(e sql.Expr) (int, bool) {
 		return 0, false
 	}
 	v, err := strconv.Atoi(n.Text)
-	if err != nil || v > 1000 {
+	if err != nil || v > math.MaxInt32 {
 		return 0, false
 	}
 	if neg {
@@ -1021,13 +1133,27 @@ func (b *sqlBinder) function(f *sql.Func, sc *sqlScope) (Expr, error) {
 		digits := 0
 		if len(f.Args) == 2 {
 			d, ok := constInt(f.Args[1])
-			if !ok {
+			if !ok || d > 1000 {
 				return Expr{}, sql.Errorf(f.Args[1].At(), uerr.KindUnsupported, "round's digits are an integer")
 			}
 			digits = d
 		}
 		x, err := b.expr(f.Args[0], sc)
-		return x.Round(digits, RoundHalfAwayFromZero), err
+		if err != nil || digits >= 0 {
+			return x.Round(max(digits, 0), RoundHalfAwayFromZero), err
+		}
+		// Negative digits round to tens, hundreds…: x / 10^-d rounded, times 10^-d,
+		// as DuckDB computes it in a DOUBLE (the audit's R15, step 585).
+		dt, err := typeOf(x, sc, f.Args[0])
+		if err != nil {
+			return Expr{}, err
+		}
+		if !dt.IsFloat() {
+			return Expr{}, sql.Errorf(f.Args[1].At(), uerr.KindUnsupported, "round of a %s to negative digits is not supported", dt).
+				Hint("cast it to DOUBLE first")
+		}
+		p := Lit(math.Pow10(-digits))
+		return x.Div(p).Round(0, RoundHalfAwayFromZero).Mul(p), nil
 	case "coalesce":
 		if len(f.Args) == 0 {
 			return Expr{}, sql.Errorf(f.P, uerr.KindValue, "coalesce takes an argument at least")
