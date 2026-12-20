@@ -619,7 +619,7 @@ def cases() -> list[Case]:
       "ORDER BY id", inputs=tu)
     q("audit_group_by_scalar", "SELECT i32 > (SELECT avg(i32) FROM t) AS hi, count(*) AS n FROM t "
       "GROUP BY 1 ORDER BY 1 NULLS FIRST")
-    refused("audit_corr_two_levels", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE EXISTS "
+    refused("audit_corr_two_levels", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t AS u WHERE EXISTS "
             "(SELECT 1 FROM t AS v WHERE v.id = u.id AND v.i16 = t.i16))", "a correlation that deep")
     refused("audit_exists_qualify", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t AS u WHERE u.id = t.id "
             "QUALIFY row_number() OVER (ORDER BY u.i16, u.id) = 1)", "a correlated subquery with QUALIFY")
