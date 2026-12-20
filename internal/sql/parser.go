@@ -237,6 +237,11 @@ func (p *parser) query() (*Query, error) {
 		switch {
 		case p.peek().is("LIMIT") && q.Limit == nil:
 			p.next()
+			// LIMIT 10% is a share of the rows; ursus refuses it by name, where
+			// parsing 10 % as a remainder found no operand (the v0.10 audit's R23).
+			if t, u := p.peek(), p.peekAt(1); (t.kind == tInt || t.kind == tNum) && (u.op("%") || u.is("PERCENT")) {
+				return nil, unsupported(u.pos, "LIMIT … PERCENT")
+			}
 			e, err := p.expr()
 			if err != nil {
 				return nil, err
@@ -418,7 +423,7 @@ func (p *parser) orderDirection(it *OrderItem) error {
 	if p.accept("DESC") {
 		it.Desc = true
 	} else {
-		p.accept("ASC")
+		it.Asc = p.accept("ASC")
 	}
 	if p.peek().is("COLLATE") {
 		return unsupported(p.peek().pos, "COLLATE")
@@ -729,6 +734,11 @@ func (p *parser) fromItem() (FromItem, error) {
 // fromPrimary is a table or a subquery, with its alias.
 func (p *parser) fromPrimary() (FromItem, error) {
 	t := p.peek()
+	if t.is("LATERAL") {
+		// Refused by name, where it was no table's name (the v0.10 audit's R22).
+		return nil, unsupported(t.pos, "LATERAL").
+			Hint("a correlated subquery in SELECT or WHERE asks the same of each row")
+	}
 	if t.op("(") {
 		if u := p.peekAt(1); !(u.is("SELECT") || u.is("WITH")) {
 			return nil, unsupported(t.pos, "a parenthesized join or a VALUES list in FROM")
@@ -1225,7 +1235,9 @@ func (p *parser) primary() (Expr, error) {
 			return &TypedLit{P: t.pos, Type: ty, Value: u.text}, nil
 		}
 	}
-	if reserved[strings.ToUpper(t.text)] {
+	if w := strings.ToUpper(t.text); reserved[w] && !((w == "LEFT" || w == "RIGHT") && p.peekAt(1).op("(")) {
+		// LEFT and RIGHT begin joins, and name functions too (the v0.10 audit's
+		// R19).
 		return nil, p.unexpected(t)
 	}
 	return p.nameOrCall()

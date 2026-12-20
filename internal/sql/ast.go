@@ -62,6 +62,7 @@ type OrderItem struct {
 	P          Pos
 	Expr       Expr
 	Desc       bool
+	Asc        bool  // ASC was written, which DuckDB prints in a name
 	NullsFirst *bool // nil: DuckDB's default, last
 }
 

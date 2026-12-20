@@ -703,4 +703,26 @@ def cases() -> list[Case]:
       "GROUP BY b ORDER BY b")
     q("audit_cast_float_precision", "SELECT id, CAST(f AS FLOAT(53)) AS a, f::FLOAT(10), CAST(i32 AS FLOAT(30)) "
       "FROM t ORDER BY id", float="rel:1e-6")
+
+    # The v0.10 audit's names and parser probes (step 587): NOT folded into IN and
+    # comparisons; negated and odd literals; keywords quoted; ASC kept; capitals
+    # bare; LEFT and RIGHT as functions; LATERAL and LIMIT % refused by name. Then
+    # the names of functions that are, or are not, keywords; doubles about the
+    # exponent's thresholds; a window's NULLS.
+    q("audit_names_not_in", "SELECT id, NOT i32 IN (1, 2), NOT NOT i32 > 0, NOT (i32 NOT IN (3)) FROM t ORDER BY id")
+    q("audit_names_folded_literals", "SELECT id, - -1, -(-2), -0, -0.0, 5., 1e20, 2.5e-5 FROM t ORDER BY id")
+    q("audit_names_keyword_column", "SELECT id, -dec, abs(dec), dec IS NULL, quarter(d) FROM t ORDER BY id")
+    q("audit_names_window_asc", "SELECT id, row_number() OVER (ORDER BY id ASC), rank() OVER "
+      "(PARTITION BY b ORDER BY i32 ASC NULLS FIRST) FROM t ORDER BY id")
+    q("audit_names_upper_ident", "SELECT id, -I32, I32 IS NULL, abs(I32) FROM t ORDER BY id")
+    q("audit_left_right", "SELECT id, left(s, 2) AS a, right(s, 2) AS b FROM t ORDER BY id")
+    refused("audit_lateral", "SELECT t.id, x.n FROM t, LATERAL (SELECT count(*) AS n FROM t AS v "
+            "WHERE v.i32 < t.i32) AS x", "LATERAL")
+    refused("audit_limit_percent", "SELECT id FROM t LIMIT 10%", "PERCENT")
+    q("audit_names_keyword_functions", "SELECT id, greatest(i32, i16), least(i32, i16), nullif(i32, 0), "
+      "year(d), month(d), left(s, 1), right(s, 0) FROM t ORDER BY id")
+    q("audit_names_double_literals", "SELECT id, 1e3, 1e15, 1e16, 1e-4, 1e-5, -1e20, 1.5e300, 12.5e-1 "
+      "FROM t WHERE id < 2 ORDER BY id")
+    q("audit_names_window_nulls", "SELECT id, row_number() OVER (ORDER BY i32 DESC NULLS LAST, id) FROM t "
+      "ORDER BY id")
     return out
