@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"math"
 	"strconv"
 	"strings"
 )
@@ -44,7 +45,7 @@ func printTo(sb *strings.Builder, e Expr, col func(*ColumnRef) string) {
 	case *IntLit:
 		sb.WriteString(intText(n.Text))
 	case *NumLit:
-		sb.WriteString(numText(n.Text))
+		sb.WriteString(numText(n.Text, false))
 	case *StringLit:
 		sb.WriteString(quoteString(n.Value))
 	case *BoolLit:
@@ -65,9 +66,25 @@ func printTo(sb *strings.Builder, e Expr, col func(*ColumnRef) string) {
 	case *Param:
 		sb.WriteString("$" + strconv.Itoa(n.Index+1))
 	case *Unary:
-		if b, ok := n.X.(*Binary); ok && n.Op == "NOT" && negated[b.Op] != "" {
-			// DuckDB turns NOT of a comparison into the comparison's negation.
-			printTo(sb, &Binary{P: b.P, Op: negated[b.Op], L: b.L, R: b.R}, col)
+		if n.Op == "NOT" {
+			if x := notFolded(n); x != Expr(n) {
+				printTo(sb, x, col)
+				return
+			}
+		}
+		if lit, neg, ok := foldedNumber(n); ok {
+			// DuckDB folds the minus signs before a number into the constant, which
+			// it prints as its value: - -1 is 1, -0.0 is 0.0 (the v0.10 audit's N2).
+			switch l := lit.(type) {
+			case *IntLit:
+				v := intText(l.Text)
+				if neg && v != "0" {
+					v = "-" + v
+				}
+				sb.WriteString(v)
+			case *NumLit:
+				sb.WriteString(numText(l.Text, neg))
+			}
 			return
 		}
 		switch {
@@ -75,10 +92,6 @@ func printTo(sb *strings.Builder, e Expr, col func(*ColumnRef) string) {
 			sb.WriteString("(NOT ")
 			printTo(sb, n.X, col)
 			sb.WriteString(")")
-		case n.Op == "-" && isNumber(n.X):
-			// DuckDB folds a negated number into the constant.
-			sb.WriteString("-")
-			printTo(sb, n.X, col)
 		default:
 			sb.WriteString(n.Op + "(")
 			printTo(sb, n.X, col)
@@ -223,7 +236,7 @@ func printTo(sb *strings.Builder, e Expr, col func(*ColumnRef) string) {
 			case name == "substring":
 				// The grammar reads every SUBSTRING( as the system's function.
 				name = `main."substring"`
-			case keywordFuncs[name]:
+			case keywords[name]:
 				name = `"` + name + `"` // a keyword of the grammar, quoted
 			}
 			sb.WriteString(name)
@@ -267,16 +280,7 @@ func printTo(sb *strings.Builder, e Expr, col func(*ColumnRef) string) {
 					sb.WriteString("ORDER BY ")
 				}
 				printTo(sb, o.Expr, col)
-				if o.Desc {
-					sb.WriteString(" DESC")
-				}
-				if o.NullsFirst != nil {
-					if *o.NullsFirst {
-						sb.WriteString(" NULLS FIRST")
-					} else {
-						sb.WriteString(" NULLS LAST")
-					}
-				}
+				orderText(sb, o)
 			}
 			sb.WriteString(")")
 		}
@@ -291,18 +295,68 @@ func flatten(e Expr, op string) []Expr {
 	return []Expr{e}
 }
 
-func isNumber(e Expr) bool {
-	switch e.(type) {
-	case *IntLit, *NumLit:
-		return true
+// notFolded is n, a NOT, as DuckDB's parser leaves it: NOT of a comparison the
+// comparison's negation, NOT of IN a NOT IN, folded from the inside out, so NOT NOT
+// x > 0 is x > 0 (the v0.10 audit's N1). Another NOT is n itself.
+func notFolded(n *Unary) Expr {
+	x := n.X
+	if u, ok := x.(*Unary); ok && u.Op == "NOT" {
+		x = notFolded(u)
 	}
-	return false
+	switch y := x.(type) {
+	case *Binary:
+		if op := negated[y.Op]; op != "" {
+			return &Binary{P: y.P, Op: op, L: y.L, R: y.R}
+		}
+	case *InList:
+		if !y.Not {
+			c := *y
+			c.Not = true
+			return &c
+		}
+	}
+	if x == n.X {
+		return n
+	}
+	return &Unary{P: n.P, Op: n.Op, X: x}
 }
 
-// keywordFuncs are the functions whose names are keywords of PostgreSQL's grammar,
-// which DuckDB quotes when it prints them.
-var keywordFuncs = map[string]bool{"nullif": true, "greatest": true, "least": true, "left": true, "right": true,
-	"year": true, "month": true, "day": true, "hour": true, "minute": true, "second": true}
+// foldedNumber is e, one or more minus signs before a number, as that number and
+// whether the signs negate it.
+func foldedNumber(e Expr) (lit Expr, neg, ok bool) {
+	for {
+		u, isUnary := e.(*Unary)
+		if !isUnary {
+			switch e.(type) {
+			case *IntLit, *NumLit:
+				return e, neg, true
+			}
+			return nil, false, false
+		}
+		if u.Op != "-" {
+			return nil, false, false
+		}
+		neg, e = !neg, u.X
+	}
+}
+
+// orderText writes an ORDER BY item's direction and nulls as DuckDB prints them
+// (OrderByNode::ToString): each only where it was written (the audit's N4).
+func orderText(sb *strings.Builder, o *OrderItem) {
+	switch {
+	case o.Desc:
+		sb.WriteString(" DESC")
+	case o.Asc:
+		sb.WriteString(" ASC")
+	}
+	if o.NullsFirst != nil {
+		if *o.NullsFirst {
+			sb.WriteString(" NULLS FIRST")
+		} else {
+			sb.WriteString(" NULLS LAST")
+		}
+	}
+}
 
 // negated is each comparison's negation.
 var negated = map[string]string{"=": "!=", "!=": "=", "<": ">=", ">=": "<", ">": "<=", "<=": ">"}
@@ -343,23 +397,57 @@ func intText(s string) string {
 	return t
 }
 
-// numText is a literal with a point or an exponent as DuckDB prints its value: a
-// DECIMAL's digits as written, its integer part's leading zeros dropped; a DOUBLE's
-// shortest text, with ".0" where it has no point.
-func numText(s string) string {
-	if strings.ContainsAny(s, "eE") {
+// numText is a literal with a point or an exponent, negated where neg, as DuckDB
+// prints its value: a DECIMAL's digits as written, its integer part's leading zeros
+// dropped and a point with no digits after it too, 5. as 5, a zero unsigned; a
+// DOUBLE, a literal with an exponent or past 38 digits, as doubleText prints it.
+func numText(s string, neg bool) string {
+	ip, fp, _ := strings.Cut(s, ".")
+	if strings.ContainsAny(s, "eE") || len(ip)+len(fp) > 38 {
 		f, err := strconv.ParseFloat(s, 64)
 		if err != nil {
 			return s
 		}
-		t := strconv.FormatFloat(f, 'f', -1, 64)
-		if !strings.Contains(t, ".") {
-			t += ".0"
+		if neg {
+			f = -f
 		}
-		return t
+		return doubleText(f)
 	}
-	ip, fp, _ := strings.Cut(s, ".")
-	return intText(ip) + "." + fp
+	t := intText(ip)
+	if fp != "" {
+		t += "." + fp
+	}
+	if neg && strings.Trim(ip+fp, "0") != "" {
+		t = "-" + t
+	}
+	return t
+}
+
+// doubleText is a DOUBLE as DuckDB prints it, {fmt}'s shortest text, as Python's
+// repr gives it: an exponent below 1e-4 or from 1e16, 1e+20 and 2.5e-05, else
+// the digits with ".0" where they have no point (the v0.10 audit's N2).
+func doubleText(f float64) string {
+	if f == 0 || math.IsInf(f, 0) || math.IsNaN(f) {
+		return strconv.FormatFloat(f, 'f', 1, 64)
+	}
+	if exp := math.Floor(math.Log10(math.Abs(f))); exp < -4 || exp >= 16 {
+		// FormatFloat's shortest digits settle the exponent where Log10 is off by
+		// one at a power of ten.
+		e := strconv.FormatFloat(f, 'e', -1, 64)
+		if k, err := strconv.Atoi(e[strings.IndexByte(e, 'e')+1:]); err == nil && k >= -4 && k < 16 {
+			return fixedText(f)
+		}
+		return e
+	}
+	return fixedText(f)
+}
+
+func fixedText(f float64) string {
+	t := strconv.FormatFloat(f, 'f', -1, 64)
+	if !strings.Contains(t, ".") {
+		t += ".0"
+	}
+	return t
 }
 
 // quoteString is s as a SQL string literal.
@@ -367,17 +455,18 @@ func quoteString(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
-// quoteIdent is a name as DuckDB writes it: quoted where it is not a plain
-// identifier of lower case, or is a reserved word.
+// quoteIdent is a name as DuckDB writes it (KeywordHelper::WriteOptionallyQuoted):
+// quoted where it is not a plain identifier, letters of either case, digits and
+// underscores, or is a keyword of any category (the v0.10 audit's N3 and N5).
 func quoteIdent(s string) string {
 	plain := s != ""
 	for i, r := range s {
-		if !(r == '_' || r >= 'a' && r <= 'z' || i > 0 && r >= '0' && r <= '9') {
+		if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || i > 0 && r >= '0' && r <= '9') {
 			plain = false
 			break
 		}
 	}
-	if plain && !reserved[strings.ToUpper(s)] {
+	if plain && !keywords[strings.ToLower(s)] {
 		return s
 	}
 	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
@@ -456,9 +545,7 @@ func QueryString(q *Query) string {
 			sb.WriteString(", ")
 		}
 		sb.WriteString(String(o.Expr))
-		if o.Desc {
-			sb.WriteString(" DESC")
-		}
+		orderText(&sb, o)
 	}
 	if q.Limit != nil {
 		sb.WriteString(" LIMIT " + String(q.Limit))

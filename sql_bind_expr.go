@@ -1317,6 +1317,17 @@ func (b *sqlBinder) function(f *sql.Func, sc *sqlScope) (Expr, error) {
 		}
 		xs, err := b.list(f.Args, sc)
 		return Coalesce(xs...), err
+	case "greatest", "least":
+		// Nulls are skipped, null where every value is, NaN the largest: DuckDB's
+		// rules and MaxHorizontal's (step 587).
+		if len(f.Args) == 0 {
+			return Expr{}, sql.Errorf(f.P, uerr.KindValue, "%s takes an argument at least", f.Name)
+		}
+		xs, err := b.list(f.Args, sc)
+		if f.Name == "greatest" {
+			return MaxHorizontal(xs...), err
+		}
+		return MinHorizontal(xs...), err
 	case "nullif":
 		if err := args(2); err != nil {
 			return Expr{}, err
@@ -1339,6 +1350,21 @@ func (b *sqlBinder) function(f *sql.Func, sc *sqlScope) (Expr, error) {
 	case "length", "len", "char_length", "character_length":
 		x, err := one()
 		return x.Str().LenChars().Cast(dtype.Int64), err
+	case "left", "right":
+		// The first or last n characters; a negative n, all but the last or first
+		// -n, is refused (the v0.10 audit's R19, step 587).
+		if err := args(2); err != nil {
+			return Expr{}, err
+		}
+		k, ok := constInt(f.Args[1])
+		if !ok || k < 0 {
+			return Expr{}, sql.Errorf(f.Args[1].At(), uerr.KindUnsupported, "%s's length other than a non-negative integer is not supported", f.Name)
+		}
+		x, err := b.expr(f.Args[0], sc)
+		if f.Name == "left" {
+			return x.Str().Head(k), err
+		}
+		return x.Str().Tail(k), err
 	case "substring", "substr":
 		// DuckDB counts characters from 1; a start before 1 is refused, its
 		// arithmetic not ursus's Slice's.
