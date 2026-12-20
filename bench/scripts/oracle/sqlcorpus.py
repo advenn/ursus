@@ -651,4 +651,33 @@ def cases() -> list[Case]:
       "(SELECT id AS __sql_w1, i32, s FROM t) AS z ORDER BY x")
     q("audit_nested_comment", "SELECT id /* a /* b */ + 1000 -- */\nFROM t ORDER BY id")
     q("audit_names_differ_in_case", "SELECT id AS a, i32 AS A FROM t ORDER BY id")
+
+    # The v0.10 audit's semantics probes (step 585): a set operation's NULL side
+    # typed by the other; dates less dates and plus integers, beside timestamps;
+    # integers as conditions; decimals cast with rounding; corr of no pairs;
+    # DISTINCT with FILTER; count(); a long substr; round to tens; a string
+    # argument beside a DATE.
+    q("audit_union_null_branch", "SELECT id, b, i16, dec FROM t WHERE id < 4 UNION ALL "
+      "SELECT id, NULL AS b, NULL AS i16, NULL AS dec FROM t WHERE id > 36 ORDER BY id")
+    q("audit_union_null_date", "SELECT d FROM t WHERE id < 3 UNION ALL SELECT NULL AS d FROM u", inputs=tu)
+    q("audit_union_both_null", "SELECT NULL AS x FROM t WHERE id < 2 UNION ALL SELECT NULL FROM t WHERE id = 39")
+    q("audit_date_diff", "SELECT id, d - DATE '2020-01-01' AS a, d - d AS b FROM t ORDER BY id")
+    q("audit_date_plus_int", "SELECT id, d + 1 AS a, d - 7 AS b, d + i32 AS c, 3 + d AS e FROM t ORDER BY id")
+    q("audit_date_vs_timestamp", "SELECT id FROM t WHERE d < TIMESTAMP '2020-02-01 12:00:00' ORDER BY id")
+    q("audit_int_logic", "SELECT id, NOT i32 AS a, i32 AND i16 AS c, i32 OR 0 AS e FROM t ORDER BY id")
+    q("audit_int_condition", "SELECT id FROM t WHERE i32 ORDER BY id")
+    q("audit_try_cast_decimal", "SELECT id, TRY_CAST(dec AS INTEGER) AS a, TRY_CAST(dec AS DECIMAL(10,1)) AS c, "
+      "TRY_CAST(-2.5 AS INTEGER) AS e FROM t ORDER BY id")
+    q("audit_cast_decimal_round", "SELECT id, CAST(dec AS BIGINT) AS a, CAST(dec AS DECIMAL(9,1)) AS c "
+      "FROM t ORDER BY id")
+    q("audit_corr_degenerate", "SELECT corr(i32, f) FILTER (WHERE id < 0) AS a, corr(i32, f) FILTER "
+      "(WHERE id = 0) AS b, corr(i16, i32) FILTER (WHERE i32 = 9) AS c FROM t", float="rel:1e-9")
+    q("audit_distinct_filter", "SELECT s, sum(DISTINCT i32) FILTER (WHERE b) AS a, avg(DISTINCT i16) "
+      "FILTER (WHERE i32 > 0) AS c, count(DISTINCT i32) FILTER (WHERE b) AS n FROM t GROUP BY s ORDER BY s",
+      float="rel:1e-12")
+    q("audit_count_no_args", "SELECT count() AS n FROM t")
+    q("audit_substr_long", "SELECT id, substr(s, 1, 2000) AS a FROM t ORDER BY id")
+    q("audit_round_negative", "SELECT id, round(f, -1) AS a, round(f, -2) AS b FROM t ORDER BY id",
+      float="rel:1e-12")
+    q("audit_param_string_date", "SELECT id FROM t WHERE d >= $1 ORDER BY id", args=["2020-03-01"])
     return out

@@ -159,7 +159,7 @@ func (b *sqlBinder) rank(rn string, parts, order []Expr) Expr {
 
 // setQuery is a set operation, then its ORDER BY and LIMIT over the result, bound
 // as over a table of its columns.
-func (b *sqlBinder) setQuery(q *sql.Query) (*LazyFrame, error) {
+func (b *sqlBinder) setQuery(q *sql.Query, branch bool) (*LazyFrame, error) {
 	lf, err := b.setOp(q.Set)
 	if err != nil {
 		return nil, err
@@ -176,16 +176,19 @@ func (b *sqlBinder) setQuery(q *sql.Query) (*LazyFrame, error) {
 		Body: &sql.Select{P: p,
 			Items: []*sql.SelectItem{{P: p, Star: &sql.Star{P: p}}},
 			From:  []sql.FromItem{&sql.TableName{P: p, Name: &sql.Ident{P: p, Name: name}}}}}
+	b.branch = branch
 	return b.query(outer)
 }
 
 // setOp is UNION [ALL], INTERSECT or EXCEPT: the left side's names, each column of
 // the two sides' supertype; INTERSECT and EXCEPT distinct, nulls equal.
 func (b *sqlBinder) setOp(op *sql.SetOp) (*LazyFrame, error) {
+	b.branch = true
 	l, err := b.query(op.Left)
 	if err != nil {
 		return nil, err
 	}
+	b.branch = true
 	r, err := b.query(op.Right)
 	if err != nil {
 		return nil, err
@@ -207,7 +210,15 @@ func (b *sqlBinder) setOp(op *sql.SetOp) (*LazyFrame, error) {
 	for i := range ls.Len() {
 		lf, rf := ls.Field(i), rs.Field(i)
 		x, y := Col(lf.Name), Col(rf.Name)
-		if lf.Type.String() != rf.Type.String() {
+		switch {
+		case lf.Type.String() == rf.Type.String():
+		case lf.Type.ID() == dtype.TypeNull:
+			// A side's bare NULL takes the other side's type, as DuckDB types it
+			// (the v0.10 audit's G8 and R9, step 585).
+			x = x.Cast(rf.Type)
+		case rf.Type.ID() == dtype.TypeNull:
+			y = y.Cast(lf.Type)
+		default:
 			st, ok := dtype.Supertype(lf.Type, rf.Type)
 			if !ok {
 				return nil, sql.Errorf(op.P, uerr.KindType, "%s's column %d is a %s on one side and a %s on the other", op.Op, i+1, lf.Type, rf.Type)

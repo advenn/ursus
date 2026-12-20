@@ -42,6 +42,10 @@ type sqlBinder struct {
 	// an IN list's or a simple CASE's, with the scope it was bound in: the second
 	// binding is the first's (the v0.10 audit's H1, step 584).
 	shared map[sql.Expr]sharedExpr
+	// branch is whether the query bound next is a set operation's side: its bare
+	// NULL columns keep no type, for the other side's to type (the v0.10 audit's
+	// G8, step 585).
+	branch bool
 	// prefix begins the names of the columns the binder adds: one the query's
 	// text does not hold, so a user's column is never one (the v0.10 audit's G6,
 	// step 583).
@@ -72,6 +76,28 @@ func (b *sqlBinder) share(e sql.Expr, sc *sqlScope) (func(), error) {
 	}
 	b.shared[e] = sharedExpr{sc: sc, x: x}
 	return func() { delete(b.shared, e) }, nil
+}
+
+// typeNulls is lf with each column of no type an INTEGER, DuckDB's type for a
+// NULL alone: a set operation's whose sides were both NULLs.
+func typeNulls(ctx context.Context, lf *LazyFrame, at0 sql.Node) (*LazyFrame, error) {
+	schema, err := lf.CollectSchema(ctx)
+	if err != nil {
+		return nil, at(at0, err)
+	}
+	var exprs []Expr
+	cast := false
+	for _, f := range schema.All() {
+		if f.Type.ID() == dtype.TypeNull {
+			exprs, cast = append(exprs, Col(f.Name).Cast(dtype.Int32).Alias(f.Name)), true
+		} else {
+			exprs = append(exprs, Col(f.Name))
+		}
+	}
+	if !cast {
+		return lf, nil
+	}
+	return lf.Select(exprs...), nil
 }
 
 // enter notes sc as the scope around the subqueries bound until the returned
@@ -124,6 +150,8 @@ type sqlOut struct {
 }
 
 func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
+	branch := b.branch
+	b.branch = false // a query inside this one is no side of its set operation
 	if len(q.With) > 0 {
 		// WITH's queries, each bound once, in order: one may name those before it.
 		scope := map[string]*sqlCTE{}
@@ -146,7 +174,11 @@ func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
 		}
 	}
 	if q.Set != nil {
-		return b.setQuery(q)
+		lf, err := b.setQuery(q, branch)
+		if err != nil || branch {
+			return lf, err
+		}
+		return typeNulls(b.ctx, lf, q)
 	}
 	s := q.Body
 	if len(s.From) == 0 {
@@ -398,8 +430,9 @@ func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
 		if err != nil {
 			return nil, err
 		}
-		// A result of no type, a NULL alone, is DuckDB's INTEGER.
-		if dt, err := typeOf(e, sc, o.expr); err == nil && dt.ID() == dtype.TypeNull {
+		// A result of no type, a NULL alone, is DuckDB's INTEGER; a set
+		// operation's side leaves it for the other side to type.
+		if dt, err := typeOf(e, sc, o.expr); err == nil && dt.ID() == dtype.TypeNull && !branch {
 			e = e.Cast(dtype.Int32)
 		}
 		exprs = append(exprs, e.Alias(o.name))

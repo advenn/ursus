@@ -66,14 +66,14 @@ The "Step" column is where each finding is placed in §3.
 | E1 | `audit_date_diff` | `d - d` is a Duration(s) | BIGINT days | 585 |
 | E2 | `audit_int_logic` | NOT, AND and OR of integers are bitwise, Int32 | BOOLEAN | 585 |
 | E3 | `audit_try_cast_decimal` | `TRY_CAST(dec AS INTEGER)` and to fewer decimal places give null for every value with a fraction | rounded half away from zero | 585 |
-| E4 | `audit_median_decimal` | median and quantile_cont of a DECIMAL are Float64 | DECIMAL(10,2) | 585 |
+| E4 | `audit_median_decimal` | median and quantile_cont of a DECIMAL are Float64 | DECIMAL(10,2) | 586 |
 | E5 | `audit_corr_degenerate` | corr with no pairs, or no spread, is NaN | NULL | 585 |
-| E6 | `audit_decimal_add_cap` | `dec * 2 + 1` is DECIMAL(19,2) | DECIMAL(18,2): the width-18 cap applies to + and - as well as * | 585 |
-| E7 | `audit_bigint_decimal_width` | `id * 0.5` is DECIMAL(18,1): BIGINT is taken as 18 digits | DECIMAL(21,1) | 585 |
-| E8 | `audit_round_decimal` | floor, ceil and round of DECIMAL(10,2) keep (11,2) | (10,0), or (10,1) for round(x, 1) | 585 |
-| E9 | `audit_round_integer` | floor and ceil of an integer stay integers | DOUBLE; round keeps the integer | 585 |
-| E10 | `audit_float32_literal` | `CAST(f AS FLOAT) * 2` is Float64 | FLOAT | 585 |
-| E11 | `audit_cast_float_precision` | `FLOAT(53)` is Float32 | DOUBLE for p > 24 | 585 |
+| E6 | `audit_decimal_add_cap` | `dec * 2 + 1` is DECIMAL(19,2) | DECIMAL(18,2): the width-18 cap applies to + and - as well as * | 586 |
+| E7 | `audit_bigint_decimal_width` | `id * 0.5` is DECIMAL(18,1): BIGINT is taken as 18 digits | DECIMAL(21,1) | 586 |
+| E8 | `audit_round_decimal` | floor, ceil and round of DECIMAL(10,2) keep (11,2) | (10,0), or (10,1) for round(x, 1) | 586 |
+| E9 | `audit_round_integer` | floor and ceil of an integer stay integers | DOUBLE; round keeps the integer | 586 |
+| E10 | `audit_float32_literal` | `CAST(f AS FLOAT) * 2` is Float64 | FLOAT | 586 |
+| E11 | `audit_cast_float_precision` | `FLOAT(53)` is Float32 | DOUBLE for p > 24 | 586 |
 | E12 | `audit_sqrt_negative`, `audit_ln_zero` | NaN, -Inf | an error | X row (§3) |
 | E13 | `audit_decimal_quotient` | `dec / 7` differs in the last bit: ursus rounds the exact quotient once | rounds twice | X row (§3) |
 
@@ -87,7 +87,7 @@ The "Step" column is where each finding is placed in §3.
 | N4 | `audit_names_window_asc` | `ORDER BY id` | `ORDER BY id ASC`, as written |
 | N5 | `audit_names_upper_ident` | `-("I32")` | `-(I32)`: capitals are not quoted |
 
-All are placed in step 586.
+All are placed in step 587.
 
 ### H. Hangs and panics
 
@@ -117,16 +117,16 @@ refused by name and listed there.
 | R11 | `audit_values_from` | VALUES in FROM; scope §1 lists it | fix the scope (§6), 587 |
 | R12 | `audit_date_plus_int`, `audit_date_vs_timestamp` | KindType | fix: date ± integer, and Date against Timestamp, 585 |
 | R13 | `audit_int_condition` | WHERE of an integer | fix with E2 (DuckDB casts to BOOLEAN), 585 |
-| R14 | `audit_hugeint_decimal`, `audit_decimal_pow`, `audit_decimal_div_mod` | an Int128 or Decimal operand has no common type, or `//` of a decimal | fix (HUGEINT as DECIMAL(38,0); `^` and `//` of decimals as DOUBLE; `%` of decimals as DuckDB types it), 585 |
+| R14 | `audit_hugeint_decimal`, `audit_decimal_pow`, `audit_decimal_div_mod` | an Int128 or Decimal operand has no common type, or `//` of a decimal | fix (HUGEINT as DECIMAL(38,0); `^` and `//` of decimals as DOUBLE; `%` of decimals as DuckDB types it), 586 |
 | R15 | `audit_round_negative` | round with negative places | fix, 585 |
 | R16 | `audit_distinct_filter` | DISTINCT with FILTER | fix: When(filter).Then(x) before Unique, 585 |
 | R17 | `audit_count_no_args` | count() | fix, 585 |
 | R18 | `audit_substr_long` | a length over 1000 | fix, 585 |
-| R19 | `audit_left_right` | LEFT and RIGHT are reserved words, so left(s, 2) is a syntax error | fix, 586 |
+| R19 | `audit_left_right` | LEFT and RIGHT are reserved words, so left(s, 2) is a syntax error | fix, 587 |
 | R20 | `audit_cast_decimal_round` | a strict cast of a fraction to an integer fails at collect | fix with E3: DuckDB rounds, 585 |
 | R21 | `audit_param_string_date` | a string parameter against a DATE | fix: cast by the hint, as a string literal is, 585 |
-| R22 | `audit_lateral` | ErrValue "expected a table's name" | refuse LATERAL by name (§6 promises it), 586 |
-| R23 | `audit_limit_percent` | ErrValue "unexpected end" | refuse PERCENT by name, 586 |
+| R22 | `audit_lateral` | ErrValue "expected a table's name" | refuse LATERAL by name (§6 promises it), 587 |
+| R23 | `audit_limit_percent` | ErrValue "unexpected end" | refuse PERCENT by name, 587 |
 
 ## 3. Placement
 
@@ -138,9 +138,10 @@ recording, as regression cases.
 | 582 | Correlation | C1–C3, R1–R4; plant a non-European supplier of part 4 so the corpus's q2 sees C1 |
 | 583 | Structure | G1–G7, P1, R5–R8 |
 | 584 | Hangs | H1 (bind each operand once, or share it), H2 |
-| 585 | Types | G8, E1–E11, R9, R12–R18, R20, R21 |
-| 586 | Names and the parser | N1–N5, R19, R22, R23 |
-| 587 | v0.10.0 prepared | the scope's §1 and §6 corrected (R10, R11); E12 and E13 as X rows; then the guide, the CHANGELOG and the API list as planned |
+| 585 | Semantics | G8, E1–E3, E5, R9, R12, R13, R15–R18, R20, R21 |
+| 586 | DECIMAL and FLOAT typing | E4, E6–E11, R14 |
+| 587 | Names and the parser | N1–N5, R19, R22, R23 |
+| 588 | v0.10.0 prepared | the scope's §1 and §6 corrected (R10, R11); E12 and E13 as X rows; then the guide, the CHANGELOG and the API list as planned |
 
 **X rows (documented differences).**
 - E12: sqrt of a negative number is NaN, and the log of zero is -Inf; DuckDB
