@@ -28,8 +28,8 @@ run as written. A pre-release audit (step 581's FuzzSQL fix, then
 [`audit-0.10-sql.md`](./context_files/audit-0.10-sql.md)) found 61 defects in the
 SQL layer against DuckDB; steps 582 to 587 fixed them or refuse them by name. The
 [user guide](https://advenn.github.io/ursus/latest/guide/sql/) has a chapter on SQL.
-The API only adds: `api/v0.10.0.txt` lists API_TOTAL features, v0.9.1's 2,532 and
-API_NEW new. The tag is off master.
+The API only adds: `api/v0.10.0.txt` lists 2,545 features, v0.9.1's 2,532 and
+13 new. The tag is off master.
 
 ### What a v0.9.1 user can trip on
 
