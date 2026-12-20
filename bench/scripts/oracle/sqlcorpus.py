@@ -64,9 +64,13 @@ def duck(sql: str, args: list | None = None, refuse: str = ""):
                 if stmt.strip():
                     con.execute(stmt)
             raise ValueError(f"DuckDB answers it; ursus refuses it: {refuse}")
-        rel = con.sql(sql, params=args or None)
-        names, types = rel.columns, [str(t) for t in rel.types]
-        rows = rel.fetchall()
+        try:
+            rel = con.sql(sql, params=args or None)
+            names, types = rel.columns, [str(t) for t in rel.types]
+            rows = rel.fetchall()
+        except duckdb.Error as e:
+            # DuckDB refuses it: recorded as a refusal, which ursus must make too.
+            raise ValueError(f"DuckDB: {e}") from e
         cols = []
         for i, (name, t) in enumerate(zip(names, types, strict=True)):
             vals = [r[i] for r in rows]
@@ -242,10 +246,13 @@ def tables_pdsh() -> dict[str, pl.DataFrame]:
         pl.when(pl.col("p_partkey") == 5).then(pl.lit("Brand#23")).otherwise(pl.col("p_brand")).alias("p_brand"),
         pl.when(pl.col("p_partkey") == 5).then(pl.lit("MED BOX")).otherwise(pl.col("p_container")).alias("p_container"),
         pl.when(pl.col("p_partkey") == 6).then(pl.lit("forest green khaki")).otherwise(pl.col("p_name")).alias("p_name"))
-    # q2's cheapest supplier of part 4 is a tie of two; q20's part 6 has two
-    # Canadian suppliers, one of whom shipped it in 1994.
-    planted = pl.DataFrame({"ps_partkey": [4, 4, 4, 6, 6], "ps_suppkey": [5, 7, 8, 9, 10],
-                            "ps_supplycost": [100.5, 80.25, 80.25, 10.0, 12.0], "ps_availqty": [50, 60, 70, 100, 100]},
+    # q2's cheapest European supplier of part 4 is a tie of two, and a Canadian
+    # one is cheaper still, so a subquery that loses its comma join's keys and
+    # takes every supplier's minimum answers no row (the v0.10 audit's C1, step
+    # 582); q20's part 6 has two Canadian suppliers, one of whom shipped it in 1994.
+    planted = pl.DataFrame({"ps_partkey": [4, 4, 4, 4, 6, 6], "ps_suppkey": [5, 7, 8, 9, 9, 10],
+                            "ps_supplycost": [100.5, 80.25, 80.25, 50.0, 10.0, 12.0],
+                            "ps_availqty": [50, 60, 70, 80, 100, 100]},
                            schema=partsupp.schema)
     partsupp = pl.concat([partsupp.filter(~pl.col("ps_partkey").is_in([4, 6])), planted]).sort("ps_partkey", "ps_suppkey")
     # Orders 196–200 hold only planted lines: q21's 196 (supplier 11 alone late)
@@ -587,4 +594,33 @@ def cases() -> list[Case]:
     refused("refuse_pragma", "PRAGMA version", "only queries")
     refused("refuse_two_statements", "SELECT id FROM t; SELECT s FROM t", "a second statement")
     refused("refuse_unknown_function", "SELECT md5(s) FROM t", "the function md5")
+
+    # The v0.10 audit's correlation probes (context_files/audit-0.10-sql.md, step
+    # 582): a comma join inside a correlated subquery keeps its keys; an
+    # expression over a correlated aggregate is computed over no rows' aggregates
+    # where no group matches; a scalar subquery in GROUP BY.
+    q("audit_corr_not_exists_comma", "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u, t AS v "
+      "WHERE u.id = v.id AND v.id = t.id) ORDER BY id", inputs=tu)
+    q("audit_corr_exists_comma", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u, t AS v "
+      "WHERE u.id = v.id AND v.i32 = t.i32 AND u.w > 7) ORDER BY id", inputs=tu)
+    q("audit_corr_scalar_comma", "SELECT id FROM t WHERE (SELECT count(*) FROM u, t AS v "
+      "WHERE u.id = v.id AND v.s = t.s) BETWEEN 1 AND 29 ORDER BY id", inputs=tu)
+    q("audit_corr_coalesce_sum", "SELECT id FROM t WHERE (SELECT coalesce(sum(w), 0) FROM u "
+      "WHERE u.id = t.id) = 0 ORDER BY id", inputs=tu)
+    q("audit_corr_count_expr", "SELECT id FROM t WHERE (SELECT count(*) + 1 FROM u WHERE u.id = t.id) = 1 "
+      "ORDER BY id", inputs=tu)
+    q("audit_corr_max_is_null", "SELECT id FROM t WHERE (SELECT max(w) FROM u WHERE u.id = t.id) IS NULL "
+      "AND (SELECT count(w) * 2 + count(*) FROM u WHERE u.id = t.id) = 0 ORDER BY id", inputs=tu)
+    q("audit_exists_limit", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.id LIMIT 1) "
+      "ORDER BY id", inputs=tu)
+    q("audit_exists_limit_zero", "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.id = t.id LIMIT 0) "
+      "ORDER BY id", inputs=tu)
+    q("audit_exists_aggregate", "SELECT id FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE u.id = t.id) "
+      "ORDER BY id", inputs=tu)
+    q("audit_group_by_scalar", "SELECT i32 > (SELECT avg(i32) FROM t) AS hi, count(*) AS n FROM t "
+      "GROUP BY 1 ORDER BY 1 NULLS FIRST")
+    refused("audit_corr_two_levels", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE EXISTS "
+            "(SELECT 1 FROM t AS v WHERE v.id = u.id AND v.i16 = t.i16))", "a correlation that deep")
+    refused("audit_exists_qualify", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t AS u WHERE u.id = t.id "
+            "QUALIFY row_number() OVER (ORDER BY u.i16, u.id) = 1)", "a correlated subquery with QUALIFY")
     return out
