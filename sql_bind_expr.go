@@ -198,6 +198,27 @@ func (b *sqlBinder) hinted(e sql.Expr, other Expr, sc *sqlScope) (Expr, error) {
 	return b.literal(e, &dt)
 }
 
+// alias binds ref as the select item it names, where aliases are in force (WHERE,
+// HAVING, QUALIFY) and no column of sc is so named; ok is whether it is one. The
+// item's expression binds as the select list binds it, over the columns alone:
+// SELECT r ... QUALIFY r, where no column is r, named itself for ever and
+// overflowed the stack (step 581), and a chain of aliases is refused by the
+// select list anyway.
+func (b *sqlBinder) alias(ref *sql.ColumnRef, sc *sqlScope) (Expr, bool, error) {
+	if len(ref.Parts) != 1 || b.holds(ref, sc) {
+		return Expr{}, false, nil
+	}
+	a, ok := b.aliases[foldName(ref.Parts[0].Name)]
+	if !ok {
+		return Expr{}, false, nil
+	}
+	aliases := b.aliases
+	b.aliases = nil
+	x, err := b.expr(a, sc)
+	b.aliases = aliases
+	return x, true, err
+}
+
 func (b *sqlBinder) expr(e sql.Expr, sc *sqlScope) (Expr, error) {
 	if g := sc.groups; g != nil {
 		c := b.canon(e, g.in)
@@ -209,6 +230,9 @@ func (b *sqlBinder) expr(e sql.Expr, sc *sqlScope) (Expr, error) {
 		}
 		if ref, ok := e.(*sql.ColumnRef); ok {
 			if _, err := b.resolve(ref, g.in); err != nil {
+				if x, ok, err := b.alias(ref, sc); ok {
+					return x, err
+				}
 				return Expr{}, err
 			}
 			return Expr{}, sql.Errorf(ref.P, uerr.KindValue, "%s is neither grouped by nor in an aggregate", sql.String(ref)).
@@ -219,16 +243,7 @@ func (b *sqlBinder) expr(e sql.Expr, sc *sqlScope) (Expr, error) {
 	case *sql.ColumnRef:
 		c, err := b.resolve(n, sc)
 		if err != nil {
-			// QUALIFY may name a result column by its alias. The alias's
-			// expression binds as the select list binds it, over the columns
-			// alone: SELECT r ... QUALIFY r, where no column is r, named itself
-			// for ever and overflowed the stack (step 581), and a chain of
-			// aliases is refused by the select list anyway.
-			if a, ok := b.aliases[foldName(n.Parts[0].Name)]; ok && len(n.Parts) == 1 && !b.holds(n, sc) {
-				aliases := b.aliases
-				b.aliases = nil
-				x, err := b.expr(a, sc)
-				b.aliases = aliases
+			if x, ok, err := b.alias(n, sc); ok {
 				return x, err
 			}
 			return Expr{}, err

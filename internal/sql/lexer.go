@@ -117,11 +117,23 @@ func lex(src string) ([]token, error) {
 				}
 				advance(n)
 			case strings.HasPrefix(src[i:], "/*"):
-				n := strings.Index(src[i+2:], "*/")
-				if n < 0 {
+				// Block comments nest, as PostgreSQL's and DuckDB's do: /* a /* b */
+				// c */ is one comment (the v0.10 audit's P1, step 583).
+				depth, j := 1, i+2
+				for depth > 0 && j < len(src) {
+					switch {
+					case strings.HasPrefix(src[j:], "/*"):
+						depth, j = depth+1, j+2
+					case strings.HasPrefix(src[j:], "*/"):
+						depth, j = depth-1, j+2
+					default:
+						j++
+					}
+				}
+				if depth > 0 {
 					return nil, Errorf(Pos{line, col}, uerr.KindValue, "a comment begun here is not closed with */")
 				}
-				advance(n + 4)
+				advance(j - i)
 			default:
 				goto token
 			}

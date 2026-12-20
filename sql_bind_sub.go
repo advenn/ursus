@@ -147,7 +147,7 @@ func (b *sqlBinder) scalar(lf *LazyFrame, sc *sqlScope, n *sql.ScalarSub, correl
 		return nil, nil, err
 	}
 	b.seq++
-	field := fmt.Sprintf("__sql_q%d", b.seq)
+	field := fmt.Sprintf(b.prefix+"q%d", b.seq)
 	if corr != nil {
 		if !correlated {
 			return nil, nil, sql.Errorf(n.P, uerr.KindUnsupported, "a correlated subquery outside WHERE is not supported").
@@ -328,7 +328,7 @@ func (b *sqlBinder) exists(lf *LazyFrame, sc *sqlScope, n *sql.Exists, not bool)
 		return nil, err
 	}
 	b.seq++
-	field := fmt.Sprintf("__sql_e%d", b.seq)
+	field := fmt.Sprintf(b.prefix+"e%d", b.seq)
 	if corr == nil {
 		// Uncorrelated, it is one answer for every row: whether q gives a row.
 		sub, err := b.query(q)
@@ -481,7 +481,7 @@ func (b *sqlBinder) in(lf *LazyFrame, sc *sqlScope, n *sql.InSubquery, not bool)
 		return nil, sql.Errorf(n.P, uerr.KindValue, "IN's subquery gives %d columns; it must give one", ss.Len())
 	}
 	b.seq++
-	field := fmt.Sprintf("__sql_i%d", b.seq)
+	field := fmt.Sprintf(b.prefix+"i%d", b.seq)
 	right := sub.Select(Col(ss.Field(0).Name).Alias(field))
 	rs, err := right.CollectSchema(b.ctx)
 	if err != nil {

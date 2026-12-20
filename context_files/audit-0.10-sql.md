@@ -55,7 +55,7 @@ The "Step" column is where each finding is placed in §3.
 | G4 | `audit_having_no_aggregate` | 40 rows | 1 row; HAVING makes the query an aggregate | 583 |
 | G5 | `audit_canon_decimal_double` | `max(i32 * 5e-1)` is deduplicated with `max(i32 * 0.5)`, so a DOUBLE column comes back DECIMAL | DOUBLE | 583 |
 | G6 | `audit_internal_name_clash` | a user's column named `__sql_w1` is overwritten by the binder's own window column | the user's column | 583 |
-| G7 | `audit_duplicate_names_case` | `id AS a, i32 AS A` answered: the duplicate check is case-sensitive | ursus's own rule refuses two result columns of one name | 583 |
+| G7 | `audit_duplicate_names_case` | ~~`id AS a, i32 AS A` answered~~ **withdrawn at step 583:** a frame's names are case-sensitive, so `a` and `A` are two columns, and DuckDB answers with both as ursus does; the probe expected a refusal wrongly, and is now `audit_names_differ_in_case` | — | — |
 | G8 | `audit_union_null_branch` | a NULL branch is typed INTEGER first, so BOOLEAN becomes Int32 1/0 and SMALLINT becomes INTEGER | the other branch's type | 584 |
 | P1 | `audit_nested_comment` | a block comment ends at the first `*/`, so a different query is answered | comments nest | 583 |
 

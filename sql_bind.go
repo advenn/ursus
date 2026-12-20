@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/advenn/ursus/dtype"
 	"github.com/advenn/ursus/internal/sql"
@@ -37,6 +38,10 @@ type sqlBinder struct {
 	// innermost last: a name only one further out holds is a correlation two
 	// levels deep (step 582).
 	outer []*sqlScope
+	// prefix begins the names of the columns the binder adds: one the query's
+	// text does not hold, so a user's column is never one (the v0.10 audit's G6,
+	// step 583).
+	prefix string
 }
 
 // enter notes sc as the scope around the subqueries bound until the returned
@@ -117,7 +122,20 @@ func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
 	if len(s.From) == 0 {
 		return nil, sql.Errorf(s.P, uerr.KindUnsupported, "a SELECT without FROM is not supported yet")
 	}
+	// The select list's aliases are in force in WHERE, HAVING and QUALIFY where no
+	// column is so named, as DuckDB has them (the v0.10 audit's R5 and R6, step
+	// 583); WHERE sees the explicit ones, the others are not bound yet. A query
+	// bound inside this one has its own.
+	saved := b.aliases
+	defer func() { b.aliases = saved }()
+	b.aliases = map[string]sql.Expr{}
+	for _, it := range s.Items {
+		if it.Alias != nil && it.Expr != nil {
+			b.aliases[foldName(it.Alias.Name)] = it.Expr
+		}
+	}
 	lf, in, err := b.from(s)
+	b.aliases = nil
 	if err != nil {
 		return nil, err
 	}
@@ -160,13 +178,35 @@ func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
 			}
 		}
 		if k.out < 0 {
+			// An expression a select item computes sorts by that item, so DISTINCT
+			// may sort by it (the v0.10 audit's R7, step 583).
+			c := b.canon(it.Expr, in)
+			for i, o := range outs {
+				if b.canon(o.expr, in) == c {
+					k.out = i
+					break
+				}
+			}
+		}
+		if k.out < 0 {
 			k.hidden = it.Expr
 		}
 		order = append(order, k)
 	}
 
 	// Grouping.
-	grouped := len(s.GroupBy) > 0 || s.GroupByAll || s.Having != nil
+	// GROUP BY ALL groups by the items that name a column outside an aggregate,
+	// not by a constant; with none it groups nothing, and the query is grouped
+	// only if it aggregates (the v0.10 audit's G2 and G3, step 583).
+	var allKeys []sql.Expr
+	if s.GroupByAll {
+		for _, o := range outs {
+			if firstAggregate(o.expr) == nil && namesColumn(o.expr) {
+				allKeys = append(allKeys, o.expr)
+			}
+		}
+	}
+	grouped := len(s.GroupBy) > 0 || len(allKeys) > 0 || s.Having != nil
 	for _, o := range outs {
 		grouped = grouped || firstAggregate(o.expr) != nil
 	}
@@ -195,14 +235,7 @@ func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
 	}
 	sc := in
 	if grouped {
-		var keys []sql.Expr
-		if s.GroupByAll {
-			for _, o := range outs {
-				if firstAggregate(o.expr) == nil {
-					keys = append(keys, o.expr)
-				}
-			}
-		}
+		keys := allKeys
 		for _, g := range s.GroupBy {
 			k, err := b.groupKey(g, outs, in)
 			if err != nil {
@@ -249,7 +282,7 @@ func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
 			if err != nil {
 				return nil, err
 			}
-			name := fmt.Sprintf("__sql_k%d", len(keyExprs))
+			name := fmt.Sprintf(b.prefix+"k%d", len(keyExprs))
 			g.keys[c] = name
 			keyExprs = append(keyExprs, e.Alias(name))
 		}
@@ -262,11 +295,15 @@ func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
 			if err != nil {
 				return nil, err
 			}
-			name := fmt.Sprintf("__sql_a%d", len(aggExprs))
+			name := fmt.Sprintf(b.prefix+"a%d", len(aggExprs))
 			g.aggs[c] = name
 			aggExprs = append(aggExprs, e.Alias(name))
 		}
 		switch {
+		case len(keyExprs) == 0 && len(aggExprs) == 0:
+			// HAVING alone makes one group of every row, which aggregates to one
+			// row (the v0.10 audit's G4, step 583).
+			lf = lf.Select(Len().Alias(b.prefix + "n"))
 		case len(keyExprs) == 0:
 			lf = lf.Select(aggExprs...)
 		case len(aggExprs) == 0:
@@ -288,7 +325,10 @@ func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
 			}
 		}
 		if s.Having != nil {
-			if lf, sc, err = b.where(lf, sc, b.conjuncts(s.Having), "HAVING"); err != nil {
+			b.aliases = outAliases(outs)
+			lf, sc, err = b.where(lf, sc, b.conjuncts(s.Having), "HAVING")
+			b.aliases = nil
+			if err != nil {
 				return nil, err
 			}
 		}
@@ -306,10 +346,7 @@ func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
 		if hasSubquery(s.Qualify) {
 			return nil, sql.Errorf(s.Qualify.At(), uerr.KindUnsupported, "a subquery in QUALIFY is not supported")
 		}
-		b.aliases = map[string]sql.Expr{}
-		for _, o := range outs {
-			b.aliases[foldName(o.name)] = o.expr
-		}
+		b.aliases = outAliases(outs)
 		e, err := b.boolean(s.Qualify, sc, "QUALIFY")
 		b.aliases = nil
 		if err != nil {
@@ -350,7 +387,7 @@ func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
 		if err != nil {
 			return nil, err
 		}
-		name := fmt.Sprintf("__sql_o%d", len(hidden))
+		name := fmt.Sprintf(b.prefix+"o%d", len(hidden))
 		hidden = append(hidden, name)
 		exprs = append(exprs, e.Alias(name))
 		order[i].out = -1 - len(hidden) // -2 is hidden[0], -3 hidden[1], …
@@ -577,7 +614,43 @@ func (b *sqlBinder) canon(e sql.Expr, sc *sqlScope) string {
 			return "\x00?" + sql.String(ref)
 		}
 		return "\x00" + c.field
-	})
+	}) + exponents(e)
+}
+
+// exponents is the text of each number e writes with an exponent: such a number
+// is a DOUBLE where the same value written without one is a DECIMAL, and both
+// print alike, so 5e-1 and 0.5 are told apart (the v0.10 audit's G5, step 583).
+func exponents(e sql.Expr) string {
+	var out string
+	if n, ok := e.(*sql.NumLit); ok && strings.ContainsAny(n.Text, "eE") {
+		out = "\x00" + n.Text
+	}
+	for _, c := range sql.Children(e) {
+		out += exponents(c)
+	}
+	return out
+}
+
+// namesColumn reports whether e names a column, outside any subquery.
+func namesColumn(e sql.Expr) bool {
+	if _, ok := e.(*sql.ColumnRef); ok {
+		return true
+	}
+	for _, c := range sql.Children(e) {
+		if namesColumn(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// outAliases are the select list's expressions by their folded names.
+func outAliases(outs []sqlOut) map[string]sql.Expr {
+	m := map[string]sql.Expr{}
+	for _, o := range outs {
+		m[foldName(o.name)] = o.expr
+	}
+	return m
 }
 
 // count is LIMIT's or OFFSET's value: a non-negative integer, a literal or a
@@ -586,10 +659,10 @@ func (b *sqlBinder) count(e sql.Expr, what string) (int, error) {
 	switch n := e.(type) {
 	case *sql.IntLit:
 		v, err := strconv.ParseInt(n.Text, 10, 64)
-		if err != nil || v > math.MaxInt32 {
+		if err != nil {
 			return 0, sql.Errorf(n.P, uerr.KindValue, "%s %s is too large", what, n.Text)
 		}
-		return int(v), nil
+		return clampCount(v), nil
 	case *sql.Param:
 		v, err := b.arg(n)
 		if err != nil {
@@ -598,11 +671,11 @@ func (b *sqlBinder) count(e sql.Expr, what string) (int, error) {
 		switch x := v.(type) {
 		case int:
 			if x >= 0 {
-				return x, nil
+				return clampCount(int64(x)), nil
 			}
 		case int64:
-			if x >= 0 && x <= math.MaxInt32 {
-				return int(x), nil
+			if x >= 0 {
+				return clampCount(x), nil
 			}
 		case int32:
 			if x >= 0 {
@@ -614,6 +687,14 @@ func (b *sqlBinder) count(e sql.Expr, what string) (int, error) {
 	return 0, sql.Errorf(e.At(), uerr.KindUnsupported, "%s of an expression is not supported", what).
 		Hint("give a number, or a parameter")
 }
+
+// maxCount is the most rows a LIMIT or OFFSET counts: more than any frame holds,
+// and two of them add without overflow. A LIMIT past it is every row, as DuckDB
+// answers LIMIT 3000000000 (the v0.10 audit's R8, step 583).
+const maxCount = math.MaxInt64 / 4
+
+// clampCount is v, at most maxCount.
+func clampCount(v int64) int { return int(min(v, maxCount)) }
 
 // arg is the value of a parameter.
 func (b *sqlBinder) arg(p *sql.Param) (any, error) {
