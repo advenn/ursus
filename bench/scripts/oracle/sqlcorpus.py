@@ -64,9 +64,13 @@ def duck(sql: str, args: list | None = None, refuse: str = ""):
                 if stmt.strip():
                     con.execute(stmt)
             raise ValueError(f"DuckDB answers it; ursus refuses it: {refuse}")
-        rel = con.sql(sql, params=args or None)
-        names, types = rel.columns, [str(t) for t in rel.types]
-        rows = rel.fetchall()
+        try:
+            rel = con.sql(sql, params=args or None)
+            names, types = rel.columns, [str(t) for t in rel.types]
+            rows = rel.fetchall()
+        except duckdb.Error as e:
+            # DuckDB refuses it: recorded as a refusal, which ursus must make too.
+            raise ValueError(f"DuckDB: {e}") from e
         cols = []
         for i, (name, t) in enumerate(zip(names, types, strict=True)):
             vals = [r[i] for r in rows]
@@ -587,4 +591,105 @@ def cases() -> list[Case]:
     refused("refuse_pragma", "PRAGMA version", "only queries")
     refused("refuse_two_statements", "SELECT id FROM t; SELECT s FROM t", "a second statement")
     refused("refuse_unknown_function", "SELECT md5(s) FROM t", "the function md5")
+
+    # The v0.10 pre-release audit (2026-12-20): four read-only reviews' suspects,
+    # each answered by DuckDB here. A probe ursus fails is a finding of the audit.
+    # Subqueries, windows and set operations.
+    q("audit_corr_not_exists_comma", "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u, t AS v "
+      "WHERE u.id = v.id AND v.id = t.id) ORDER BY id", inputs=tu)
+    q("audit_corr_exists_comma", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u, t AS v "
+      "WHERE u.id = v.id AND v.i32 = t.i32 AND u.w > 7) ORDER BY id", inputs=tu)
+    q("audit_corr_scalar_comma", "SELECT id FROM t WHERE (SELECT count(*) FROM u, t AS v "
+      "WHERE u.id = v.id AND v.s = t.s) BETWEEN 1 AND 29 ORDER BY id", inputs=tu)
+    q("audit_corr_coalesce_sum", "SELECT id FROM t WHERE (SELECT coalesce(sum(w), 0) FROM u "
+      "WHERE u.id = t.id) = 0 ORDER BY id", inputs=tu)
+    q("audit_corr_count_expr", "SELECT id FROM t WHERE (SELECT count(*) + 1 FROM u WHERE u.id = t.id) = 1 "
+      "ORDER BY id", inputs=tu)
+    q("audit_corr_two_levels", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE EXISTS "
+      "(SELECT 1 FROM t AS v WHERE v.id = u.id AND v.i16 = t.i16)) ORDER BY id", inputs=tu)
+    q("audit_exists_qualify", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.id "
+      "QUALIFY row_number() OVER (ORDER BY w, u.id) = 1) ORDER BY id", inputs=tu)
+    q("audit_exists_limit", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.id LIMIT 1) "
+      "ORDER BY id", inputs=tu)
+    q("audit_group_by_scalar", "SELECT i32 > (SELECT avg(i32) FROM t) AS hi, count(*) AS n FROM t "
+      "GROUP BY 1 ORDER BY 1 NULLS FIRST")
+    q("audit_union_null_branch", "SELECT id, b, i16, dec FROM t WHERE id < 4 UNION ALL "
+      "SELECT id, NULL AS b, NULL AS i16, NULL AS dec FROM t WHERE id > 36 ORDER BY id")
+    q("audit_union_null_date", "SELECT d FROM t WHERE id < 3 UNION ALL SELECT NULL AS d FROM u", inputs=tu)
+    q("audit_union_literal_branch", "SELECT i16, d FROM t WHERE id < 3 UNION ALL "
+      "SELECT 7, '2020-01-05' FROM t WHERE id = 39")
+    q("audit_qualify_alias_grouped", "SELECT s, count(*) AS n, rank() OVER (ORDER BY count(*) DESC, s "
+      "NULLS FIRST) AS r FROM t GROUP BY s QUALIFY r <= 3 ORDER BY r")
+    q("audit_win_agg_grouped", "SELECT s, count(*) AS n, sum(count(*)) OVER () AS total FROM t "
+      "GROUP BY s ORDER BY s NULLS FIRST")
+    # The select list, grouping, ordering and FROM.
+    q("audit_comma_star_order", "SELECT * FROM region, supplier, nation WHERE s_nationkey = n_nationkey "
+      "AND n_regionkey = r_regionkey ORDER BY s_suppkey",
+      inputs={k: pdsh[k] for k in ("region", "supplier", "nation")})
+    q("audit_distinct_order_qualified", "SELECT DISTINCT t.s FROM t JOIN u ON t.id = u.id "
+      "ORDER BY t.s NULLS FIRST", inputs=tu)
+    q("audit_distinct_order_expr", "SELECT DISTINCT upper(s) FROM t ORDER BY upper(s) NULLS FIRST")
+    q("audit_having_alias", "SELECT s, count(*) AS n FROM t GROUP BY s HAVING n > 4 ORDER BY s")
+    q("audit_where_alias", "SELECT id, i32 * 2 AS x FROM t WHERE x > 10 ORDER BY id")
+    q("audit_group_by_all_constant", "SELECT 'k' AS tag, count(*) AS n FROM t WHERE id < 0 GROUP BY ALL")
+    q("audit_group_by_all_literal_only", "SELECT 'k' AS tag FROM t GROUP BY ALL")
+    q("audit_having_no_aggregate", "SELECT 'a' AS c FROM t HAVING 1 = 1")
+    q("audit_limit_huge", "SELECT id FROM t ORDER BY id LIMIT 3000000000")
+    q("audit_values_from", "SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS v(k, s) ORDER BY k")
+    refused("audit_lateral", "SELECT t.id, x.n FROM t, LATERAL (SELECT count(*) AS n FROM t AS v "
+            "WHERE v.i32 < t.i32) AS x", "LATERAL")
+    refused("audit_duplicate_names_case", "SELECT id AS a, i32 AS A FROM t", "two result columns")
+    # Expressions and functions.
+    q("audit_date_diff", "SELECT id, d - DATE '2020-01-01' AS a, d - d AS b FROM t ORDER BY id")
+    q("audit_date_plus_int", "SELECT id, d + 1 AS a, d - 7 AS b, d + i32 AS c FROM t ORDER BY id")
+    q("audit_date_vs_timestamp", "SELECT id FROM t WHERE d < TIMESTAMP '2020-02-01 12:00:00' ORDER BY id")
+    q("audit_int_logic", "SELECT id, NOT i32 AS a, i32 AND i16 AS c, i32 OR 0 AS e FROM t ORDER BY id")
+    q("audit_int_condition", "SELECT id FROM t WHERE i32 ORDER BY id")
+    q("audit_hugeint_decimal", "SELECT s, 100.0 * sum(i32) / count(*) AS pct, sum(i16) * 0.5 AS half FROM t "
+      "GROUP BY s HAVING sum(i32) > 2.5 ORDER BY s", float="rel:1e-12")
+    q("audit_decimal_pow", "SELECT id, abs(f) ^ 0.5 AS a, power(abs(i16), 0.5) AS b, dec ^ 2 AS c, "
+      "sqrt(abs(dec)) AS e FROM t ORDER BY id", float="rel:1e-12")
+    q("audit_decimal_div_mod", "SELECT id, dec // 2 AS a, i32 // 2.5 AS b, dec % 3 AS c, i32 % 2.5 AS e "
+      "FROM t ORDER BY id")
+    q("audit_decimal_quotient", "SELECT id, dec / 3 AS a, dec / 7 AS b FROM t ORDER BY id")
+    q("audit_decimal_add_cap", "SELECT id, dec * 2 + 1 AS a, dec * dec - dec AS b FROM t ORDER BY id")
+    q("audit_bigint_decimal_width", "SELECT id, id * 0.5 AS a, id * dec AS b FROM t ORDER BY id")
+    q("audit_round_decimal", "SELECT id, floor(dec) AS a, ceil(dec) AS b, round(dec) AS c, round(dec, 1) AS e "
+      "FROM t ORDER BY id")
+    q("audit_round_integer", "SELECT id, floor(i32) AS a, ceil(i16) AS b, round(id) AS c, round(i32, 1) AS e "
+      "FROM t ORDER BY id")
+    q("audit_round_negative", "SELECT id, round(f, -1) AS a, round(f, -2) AS b FROM t ORDER BY id",
+      float="rel:1e-12")
+    q("audit_float32_literal", "SELECT id, CAST(f AS FLOAT) * 2 AS a, CAST(f AS FLOAT) - 1 AS b, "
+      "CAST(f AS FLOAT) * 0.5 AS c, sqrt(abs(CAST(f AS FLOAT))) AS e FROM t ORDER BY id", float="rel:1e-6")
+    q("audit_distinct_filter", "SELECT s, sum(DISTINCT i32) FILTER (WHERE b) AS a, avg(DISTINCT i16) "
+      "FILTER (WHERE i32 > 0) AS c FROM t GROUP BY s ORDER BY s", float="rel:1e-12")
+    q("audit_median_decimal", "SELECT b, median(dec) AS m, quantile_cont(dec, 0.25) AS q FROM t "
+      "GROUP BY b ORDER BY b")
+    q("audit_corr_degenerate", "SELECT corr(i32, f) FILTER (WHERE id < 0) AS a, corr(i32, f) FILTER "
+      "(WHERE id = 0) AS b, corr(i16, i32) FILTER (WHERE i32 = 9) AS c FROM t", float="rel:1e-9")
+    q("audit_count_no_args", "SELECT count() AS n FROM t")
+    q("audit_substr_long", "SELECT id, substr(s, 1, 2000) AS a FROM t ORDER BY id")
+    q("audit_left_right", "SELECT id, left(s, 2) AS a, right(s, 2) AS b FROM t ORDER BY id")
+    q("audit_sqrt_negative", "SELECT id, sqrt(i16) AS a FROM t ORDER BY id")
+    q("audit_ln_zero", "SELECT id, ln(i16 - i16) AS a FROM t ORDER BY id")
+    # Literals, casts, parameters and names.
+    q("audit_try_cast_decimal", "SELECT id, TRY_CAST(dec AS INTEGER) AS a, TRY_CAST(dec AS DECIMAL(10,1)) AS c, "
+      "TRY_CAST(-2.5 AS INTEGER) AS e FROM t ORDER BY id")
+    q("audit_cast_decimal_round", "SELECT id, CAST(dec AS BIGINT) AS a, CAST(dec AS DECIMAL(9,1)) AS c "
+      "FROM t ORDER BY id")
+    q("audit_canon_decimal_double", "SELECT max(i32 * 0.5) AS a, max(i32 * 5e-1) AS b FROM t")
+    q("audit_param_string_date", "SELECT id FROM t WHERE d >= $1 ORDER BY id", args=["2020-03-01"])
+    q("audit_cast_float_precision", "SELECT id, CAST(f AS FLOAT(53)) AS a, f::FLOAT(10), CAST(i32 AS FLOAT(30)) "
+      "FROM t ORDER BY id", float="rel:1e-6")
+    q("audit_names_not_in", "SELECT id, NOT i32 IN (1, 2), NOT NOT i32 > 0, NOT (i32 NOT IN (3)) FROM t ORDER BY id")
+    q("audit_names_folded_literals", "SELECT id, - -1, -(-2), -0, -0.0, 5., 1e20, 2.5e-5 FROM t ORDER BY id")
+    q("audit_names_keyword_column", "SELECT id, -dec, abs(dec), dec IS NULL, quarter(d) FROM t ORDER BY id")
+    q("audit_names_window_asc", "SELECT id, row_number() OVER (ORDER BY id ASC), rank() OVER "
+      "(PARTITION BY b ORDER BY i32 ASC NULLS FIRST) FROM t ORDER BY id")
+    q("audit_names_upper_ident", "SELECT id, -I32, I32 IS NULL, abs(I32) FROM t ORDER BY id")
+    q("audit_internal_name_clash", "SELECT __sql_w1 AS x, max(i32) OVER (PARTITION BY s) AS y FROM "
+      "(SELECT id AS __sql_w1, i32, s FROM t) AS z ORDER BY x")
+    q("audit_nested_comment", "SELECT id /* a /* b */ + 1000 -- */\nFROM t ORDER BY id")
+    refused("audit_limit_percent", "SELECT id FROM t LIMIT 10%", "PERCENT")
     return out
