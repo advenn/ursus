@@ -33,6 +33,17 @@ type sqlBinder struct {
 	// bound is a column a correlated predicate names inside its subquery: the
 	// column of the subquery's frame it is.
 	bound map[*sql.ColumnRef]sqlCol
+	// outer are the scopes of the queries around the subquery being bound, the
+	// innermost last: a name only one further out holds is a correlation two
+	// levels deep (step 582).
+	outer []*sqlScope
+}
+
+// enter notes sc as the scope around the subqueries bound until the returned
+// function is called.
+func (b *sqlBinder) enter(sc *sqlScope) func() {
+	b.outer = append(b.outer, sc)
+	return func() { b.outer = b.outer[:len(b.outer)-1] }
 }
 
 // sqlCol is a column a name in the query may refer to.
@@ -218,6 +229,13 @@ func (b *sqlBinder) query(q *sql.Query) (*LazyFrame, error) {
 				if err := collect(k.hidden); err != nil {
 					return nil, err
 				}
+			}
+		}
+		// A scalar subquery in a key is joined in before grouping, where the key is
+		// computed (the v0.10 audit's R4, step 582).
+		for _, k := range keys {
+			if lf, in, err = b.attachScalars(lf, in, k, func(bool) bool { return true }, false); err != nil {
+				return nil, err
 			}
 		}
 		g := &sqlGroups{keys: map[string]string{}, aggs: map[string]string{}, in: in}

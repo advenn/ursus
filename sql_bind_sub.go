@@ -141,6 +141,7 @@ func oneAggregate(q *sql.Query) bool {
 
 // scalar joins the scalar subquery n into lf as a column of its own.
 func (b *sqlBinder) scalar(lf *LazyFrame, sc *sqlScope, n *sql.ScalarSub, correlated bool) (*LazyFrame, *sqlScope, error) {
+	defer b.enter(sc)()
 	corr, err := b.correlation(n.Query, sc)
 	if err != nil {
 		return nil, nil, err
@@ -187,14 +188,19 @@ func (b *sqlBinder) correlatedScalar(lf *LazyFrame, sc *sqlScope, n *sql.ScalarS
 		return nil, nil, sql.Errorf(n.P, uerr.KindUnsupported, "a correlated subquery with GROUP BY or HAVING is not supported")
 	case !oneAggregate(q):
 		return nil, nil, sql.Errorf(n.P, uerr.KindUnsupported, "a scalar subquery other than one aggregate without GROUP BY is not supported")
+	case q.Body.Qualify != nil:
+		return nil, nil, sql.Errorf(n.P, uerr.KindUnsupported, "a correlated subquery with QUALIFY is not supported")
 	}
+	// Each aggregate of the item is a column of the subquery, grouped by the
+	// correlation's inner sides and LEFT joined on them; the item is computed
+	// outside, over those columns. A row no group matches computes it over the
+	// aggregates of no rows, a count 0 and any other null, as DuckDB does:
+	// coalesce(sum(w), 0) is 0 there and count(*) + 1 is 1 (the v0.10 audit's C3
+	// and R1, step 582).
 	item := q.Body.Items[0].Expr
-	isCount := false
-	if f, ok := item.(*sql.Func); ok && f.Name == "count" {
-		isCount = true
-	} else if hasCount(item) {
-		return nil, nil, sql.Errorf(n.P, uerr.KindUnsupported, "a correlated subquery's count inside an expression is not supported").
-			Hint("compute the expression outside the subquery: (SELECT count(*) …) + 1")
+	var aggs []*sql.Func
+	if err := collectAggregates(item, &aggs); err != nil {
+		return nil, nil, err
 	}
 	body := *q.Body
 	body.Where = andOf(corr.plain)
@@ -208,8 +214,22 @@ func (b *sqlBinder) correlatedScalar(lf *LazyFrame, sc *sqlScope, n *sql.ScalarS
 		body.Items = append(body.Items, &sql.SelectItem{P: k.at.At(), Expr: k.inner, Alias: &sql.Ident{Name: name}})
 		body.GroupBy = append(body.GroupBy, k.inner)
 	}
-	value := field + "_v"
-	body.Items = append(body.Items, &sql.SelectItem{P: n.P, Expr: item, Alias: &sql.Ident{Name: value}})
+	// The aggregates by their canonical text over no columns, as the item's
+	// binding below looks them up.
+	g := &sqlGroups{keys: map[string]string{}, aggs: map[string]string{}, in: &sqlScope{}}
+	var counts []string
+	for _, f := range aggs {
+		c := b.canon(f, g.in)
+		if _, dup := g.aggs[c]; dup {
+			continue
+		}
+		name := fmt.Sprintf("%s_a%d", field, len(g.aggs))
+		g.aggs[c] = name
+		body.Items = append(body.Items, &sql.SelectItem{P: f.P, Expr: f, Alias: &sql.Ident{Name: name}})
+		if f.Name == "count" {
+			counts = append(counts, name)
+		}
+	}
 	right, err := b.query(&sql.Query{P: q.P, Body: &body})
 	if err != nil {
 		return nil, nil, err
@@ -219,9 +239,20 @@ func (b *sqlBinder) correlatedScalar(lf *LazyFrame, sc *sqlScope, n *sql.ScalarS
 		return nil, nil, err
 	}
 	lf = lf.Join(right, JoinHow(JoinLeft), JoinLeftOn(lk...), JoinRightOn(rkx...), JoinCoalesce(false))
-	v := Col(value)
-	if isCount {
-		v = Coalesce(v, Lit(int64(0)))
+	var fill []Expr
+	for _, name := range counts {
+		fill = append(fill, Coalesce(Col(name), Lit(int64(0))).Alias(name))
+	}
+	if len(fill) > 0 {
+		lf = lf.WithColumns(fill...)
+	}
+	joined, err := lf.CollectSchema(b.ctx)
+	if err != nil {
+		return nil, nil, at(n, err)
+	}
+	v, err := b.expr(item, &sqlScope{cols: sc.cols, schema: joined, groups: g})
+	if err != nil {
+		return nil, nil, err
 	}
 	lf = lf.WithColumns(v.Alias(field))
 	schema, err := lf.CollectSchema(b.ctx)
@@ -230,19 +261,6 @@ func (b *sqlBinder) correlatedScalar(lf *LazyFrame, sc *sqlScope, n *sql.ScalarS
 	}
 	b.subField[n] = field
 	return lf, widen(sc, schema), nil
-}
-
-// hasCount reports whether e holds a count.
-func hasCount(e sql.Expr) bool {
-	if f, ok := e.(*sql.Func); ok && f.Name == "count" {
-		return true
-	}
-	for _, c := range sql.Children(e) {
-		if hasCount(c) {
-			return true
-		}
-	}
-	return false
 }
 
 // andOf is the terms AND-ed, or nil for none.
@@ -303,6 +321,7 @@ func (b *sqlBinder) alike(x Expr, xs *sqlScope, y Expr, ys *sqlScope, at sql.Nod
 
 // exists filters lf by [NOT] EXISTS (q).
 func (b *sqlBinder) exists(lf *LazyFrame, sc *sqlScope, n *sql.Exists, not bool) (*LazyFrame, error) {
+	defer b.enter(sc)()
 	q := n.Query
 	corr, err := b.correlation(q, sc)
 	if err != nil {
@@ -323,11 +342,37 @@ func (b *sqlBinder) exists(lf *LazyFrame, sc *sqlScope, n *sql.Exists, not bool)
 		return lf.Filter(Col(field).Gt(Lit(0))), nil
 	}
 	s := q.Body
-	if len(s.GroupBy) > 0 || s.GroupByAll || s.Having != nil || firstAggregateOf(s.Items) != nil {
+	switch {
+	case len(s.GroupBy) > 0 || s.GroupByAll || s.Having != nil:
 		return nil, sql.Errorf(n.P, uerr.KindUnsupported, "a correlated subquery with GROUP BY or HAVING is not supported")
+	case s.Qualify != nil:
+		// Its windows would run before the correlation filters their rows (the
+		// v0.10 audit's C2, step 582).
+		return nil, sql.Errorf(n.P, uerr.KindUnsupported, "a correlated subquery with QUALIFY is not supported")
+	case q.Offset != nil:
+		return nil, sql.Errorf(n.P, uerr.KindUnsupported, "a correlated EXISTS with OFFSET is not supported")
 	}
-	if q.Limit != nil || q.Offset != nil {
-		return nil, sql.Errorf(n.P, uerr.KindUnsupported, "a correlated EXISTS with LIMIT or OFFSET is not supported")
+	none := false // whether q gives no row for any outer row
+	if q.Limit != nil {
+		// A LIMIT but 0 keeps a row where there is one (the audit's R3).
+		k, err := b.count(q.Limit, "LIMIT")
+		if err != nil {
+			return nil, err
+		}
+		none = k == 0
+	}
+	if !none && firstAggregateOf(s.Items) != nil {
+		// An aggregate without GROUP BY gives one row, whatever it reads.
+		if not {
+			return lf.Filter(Lit(false)), nil
+		}
+		return lf, nil
+	}
+	if none {
+		if not {
+			return lf, nil
+		}
+		return lf.Filter(Lit(false)), nil
 	}
 	body := *s
 	body.Where = andOf(corr.plain)
@@ -415,6 +460,7 @@ func firstAggregateOf(items []*sql.SelectItem) *sql.Func {
 // in filters lf by x [NOT] IN (q): a semi join; NOT IN an anti join, and where q
 // gives a null no row, and where q gives no row every row, a null x's too.
 func (b *sqlBinder) in(lf *LazyFrame, sc *sqlScope, n *sql.InSubquery, not bool) (*LazyFrame, error) {
+	defer b.enter(sc)()
 	corr, err := b.correlation(n.Query, sc)
 	if err != nil {
 		return nil, err
@@ -491,6 +537,15 @@ func (b *sqlBinder) correlation(q *sql.Query, outer *sqlScope) (*sqlCorr, error)
 			case b.holds(ref, osc):
 				return false, true, nil
 			}
+			for _, o := range b.outer {
+				if o.groups != nil {
+					o = o.groups.in
+				}
+				if o != osc && b.holds(ref, o) {
+					return false, false, sql.Errorf(ref.P, uerr.KindUnsupported, "a subquery names %s, a column of a query two or more levels around it; a correlation that deep is not supported", sql.String(ref)).
+						Hint("join the outer query's table into the middle subquery, or rewrite the inner subquery as a join")
+				}
+			}
 			_, err := b.resolve(ref, isc)
 			return false, false, err
 		}
@@ -522,6 +577,22 @@ func (b *sqlBinder) correlation(q *sql.Query, outer *sqlScope) (*sqlCorr, error)
 	}
 	corr := &sqlCorr{}
 	seen := map[string]bool{}
+	// The conjuncts FROM took as a comma join's keys are plain too: the subquery
+	// is bound again from plain, and its comma join needs them again, or it is a
+	// cross join (the v0.10 audit's C1, step 582).
+	left := map[sql.Expr]bool{}
+	for _, c := range rest {
+		left[c] = true
+	}
+	var conj []sql.Expr
+	if q.Body.Where != nil {
+		conj = b.conjuncts(q.Body.Where)
+	}
+	for _, c := range conj {
+		if !left[c] {
+			corr.plain = append(corr.plain, c)
+		}
+	}
 	for _, c := range rest {
 		_, out, err := side(c, nil)
 		if err != nil {
